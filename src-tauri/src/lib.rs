@@ -1,0 +1,582 @@
+//! Uronto VPN for Windows — Powered by ABS Computer.
+//!
+//! Backend responsibilities (the frontend is plain HTML/CSS/JS in ../src):
+//!   * ABS API client (https://abs-computer.com/uronto-api.php) — done here in
+//!     Rust so the webview never hits CORS and the token never lives in JS
+//!     storage. The token is kept in Windows Credential Manager (keyring).
+//!   * WireGuard tunnel control through the OFFICIAL WireGuard for Windows
+//!     client: `wireguard.exe /installtunnelservice <conf>` /
+//!     `/uninstalltunnelservice UrontoVPN`. Installing a tunnel service needs
+//!     administrator rights, so Connect/Disconnect show a Windows UAC prompt
+//!     (v0.1 honest path; a future signed helper service installed once by
+//!     the installer would remove the per-connect prompt).
+//!   * System tray, close-to-tray, launch-at-startup (HKCU Run key),
+//!     GitHub Release update check (abushaidsheik/uronto-desktop).
+
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tauri::{
+    menu::{Menu, MenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    Manager, State, WindowEvent,
+};
+
+const API_BASE: &str = "https://abs-computer.com/uronto-api.php";
+const GITHUB_REPO: &str = "abushaidsheik/uronto-desktop";
+const TUNNEL_NAME: &str = "UrontoVPN";
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub struct AppState {
+    minimize_to_tray: AtomicBool,
+}
+
+// ------------------------------------------------------------------ helpers
+
+fn http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .user_agent(format!("UrontoVPN-Windows/{APP_VERSION}"))
+        .build()
+        .map_err(|e| format!("সংযোগ তৈরি করা যায়নি: {e}"))
+}
+
+fn server_message(v: &Value) -> Option<String> {
+    v.get("error")
+        .or_else(|| v.get("message"))
+        .and_then(|m| m.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Parse an API response the same defensive way the Android app does:
+/// `ok`/`success` flag when present, server error/message wins.
+async fn read_api(resp: reqwest::Response) -> Result<Value, String> {
+    let status = resp.status();
+    let text = resp
+        .text()
+        .await
+        .map_err(|_| "সার্ভার থেকে উত্তর পড়া যায়নি।".to_string())?;
+    let value: Value = serde_json::from_str(&text).map_err(|_| {
+        if status.as_u16() == 401 || status.as_u16() == 403 {
+            "লগইন মেয়াদ শেষ, আবার লগইন করুন।".to_string()
+        } else {
+            format!("সার্ভার থেকে সঠিক উত্তর আসেনি (HTTP {})।", status.as_u16())
+        }
+    })?;
+    let ok = value
+        .get("ok")
+        .or_else(|| value.get("success"))
+        .and_then(|f| f.as_bool())
+        .unwrap_or(true);
+    if !status.is_success() || !ok {
+        return Err(server_message(&value).unwrap_or_else(|| {
+            if status.as_u16() == 401 || status.as_u16() == 403 {
+                "লগইন মেয়াদ শেষ, আবার লগইন করুন।".to_string()
+            } else {
+                format!("সার্ভারে সমস্যা হয়েছে (HTTP {})।", status.as_u16())
+            }
+        }));
+    }
+    Ok(value)
+}
+
+fn net_err(e: reqwest::Error) -> String {
+    if e.is_connect() || e.is_timeout() {
+        "ইন্টারনেট সংযোগ পাওয়া যাচ্ছে না। সংযোগ দেখে আবার চেষ্টা করুন।".to_string()
+    } else {
+        format!("সার্ভারে পৌঁছানো যায়নি: {e}")
+    }
+}
+
+// ------------------------------------------------------------- token store
+// Windows Credential Manager via keyring — never a plain file, never JS.
+
+fn token_entry() -> Result<keyring::Entry, String> {
+    keyring::Entry::new("Uronto VPN", "api-token")
+        .map_err(|e| format!("টোকেন সংরক্ষণে সমস্যা: {e}"))
+}
+
+fn save_token(token: &str) -> Result<(), String> {
+    token_entry()?
+        .set_password(token)
+        .map_err(|e| format!("টোকেন সংরক্ষণে সমস্যা: {e}"))
+}
+
+fn load_token() -> Option<String> {
+    token_entry().ok()?.get_password().ok().filter(|t| !t.is_empty())
+}
+
+fn clear_token() {
+    if let Ok(entry) = token_entry() {
+        let _ = entry.delete_credential();
+    }
+}
+
+// ---------------------------------------------------------------- API cmds
+
+#[tauri::command]
+async fn login(identifier: String, password: String) -> Result<Value, String> {
+    let client = http_client()?;
+    let resp = client
+        .post(format!("{API_BASE}?action=login"))
+        .form(&[("identifier", identifier.trim()), ("password", password.as_str())])
+        .send()
+        .await
+        .map_err(net_err)?;
+    let value = read_api(resp).await?;
+    let token = value
+        .get("token")
+        .and_then(|t| t.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if token.is_empty() {
+        return Err("সার্ভার টোকেন দেয়নি, আবার চেষ্টা করুন।".to_string());
+    }
+    save_token(&token)?;
+    // Never hand the token to the frontend.
+    Ok(json!({ "user": value.get("user").cloned().unwrap_or(Value::Null) }))
+}
+
+#[tauri::command]
+async fn me() -> Result<Value, String> {
+    let token = load_token().ok_or("লগইন করা নেই।")?;
+    let client = http_client()?;
+    let resp = client
+        .get(format!("{API_BASE}?action=me"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .map_err(net_err)?;
+    let status = resp.status().as_u16();
+    match read_api(resp).await {
+        Ok(v) => Ok(v),
+        Err(msg) => {
+            if status == 401 || status == 403 {
+                clear_token();
+            }
+            Err(msg)
+        }
+    }
+}
+
+#[tauri::command]
+async fn packages() -> Result<Value, String> {
+    let client = http_client()?;
+    let resp = client
+        .get(format!("{API_BASE}?action=packages"))
+        .send()
+        .await
+        .map_err(net_err)?;
+    read_api(resp).await
+}
+
+#[tauri::command]
+async fn logout() -> Result<(), String> {
+    if let Some(token) = load_token() {
+        if let Ok(client) = http_client() {
+            let _ = client
+                .post(format!("{API_BASE}?action=logout"))
+                .bearer_auth(&token)
+                .send()
+                .await;
+        }
+    }
+    clear_token();
+    Ok(())
+}
+
+#[tauri::command]
+fn has_session() -> bool {
+    load_token().is_some()
+}
+
+// -------------------------------------------------------------- WireGuard
+
+fn wireguard_exe() -> Option<PathBuf> {
+    let candidates = [
+        r"C:\Program Files\WireGuard\wireguard.exe",
+        r"C:\Program Files (x86)\WireGuard\wireguard.exe",
+    ];
+    candidates
+        .iter()
+        .map(PathBuf::from)
+        .find(|p| p.exists())
+}
+
+fn service_state() -> &'static str {
+    // `sc.exe query WireGuardTunnel$UrontoVPN` — no shell, $ is literal here.
+    let out = Command::new("sc.exe")
+        .args(["query", &format!("WireGuardTunnel${TUNNEL_NAME}")])
+        .output();
+    match out {
+        Ok(o) => {
+            let text = String::from_utf8_lossy(&o.stdout).to_uppercase();
+            if text.contains("RUNNING") {
+                "running"
+            } else if text.contains("STOPPED") || text.contains("STATE") {
+                "stopped"
+            } else {
+                "absent"
+            }
+        }
+        Err(_) => "absent",
+    }
+}
+
+#[derive(Serialize)]
+struct VpnStatus {
+    wireguard_installed: bool,
+    connected: bool,
+    service: String,
+}
+
+#[tauri::command]
+fn vpn_status() -> VpnStatus {
+    let state = service_state();
+    VpnStatus {
+        wireguard_installed: wireguard_exe().is_some(),
+        connected: state == "running",
+        service: state.to_string(),
+    }
+}
+
+/// Run a command elevated (UAC). Returns the child exit code.
+/// 1223 = user cancelled the UAC prompt.
+fn run_elevated(exe: &PathBuf, args: &[String]) -> Result<i32, String> {
+    let ps_quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
+    let arg_list = args
+        .iter()
+        .map(|a| ps_quote(a))
+        .collect::<Vec<_>>()
+        .join(",");
+    let script = format!(
+        "try {{ $p = Start-Process -FilePath {} -ArgumentList {} -Verb RunAs -Wait -PassThru -WindowStyle Hidden; exit $p.ExitCode }} catch {{ exit 1223 }}",
+        ps_quote(&exe.to_string_lossy()),
+        arg_list
+    );
+    let status = Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &script,
+        ])
+        .status()
+        .map_err(|e| format!("Windows অনুমতির জানালা খোলা যায়নি: {e}"))?;
+    Ok(status.code().unwrap_or(-1))
+}
+
+fn validate_profile(profile: &str) -> Result<(), String> {
+    let lower = profile.to_lowercase();
+    if !lower.contains("[interface]") || !lower.contains("[peer]") {
+        return Err("সার্ভার থেকে সঠিক VPN প্রোফাইল আসেনি।".to_string());
+    }
+    // Command-execution directives are never accepted from the network,
+    // even though WireGuard for Windows itself ignores them.
+    for bad in ["postup", "postdown", "preup", "predown"] {
+        if lower.lines().any(|l| l.trim_start().starts_with(bad)) {
+            return Err("VPN প্রোফাইলে অননুমোদিত নির্দেশ আছে, সংযোগ বন্ধ রাখা হলো।".to_string());
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn vpn_connect(app: tauri::AppHandle, profile: String) -> Result<VpnStatus, String> {
+    validate_profile(&profile)?;
+    let exe = wireguard_exe().ok_or(
+        "এই কম্পিউটারে WireGuard বসানো নেই। আগে অফিসিয়াল WireGuard for Windows বসান, তারপর আবার চেষ্টা করুন।",
+    )?;
+    if service_state() == "running" {
+        return Ok(vpn_status());
+    }
+    // The .conf filename becomes the tunnel name, so it must be UrontoVPN.conf.
+    // It contains the private key: kept in the per-user app data folder.
+    let dir = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| format!("অ্যাপের ফোল্ডার পাওয়া যায়নি: {e}"))?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("ফোল্ডার তৈরি করা যায়নি: {e}"))?;
+    let conf = dir.join(format!("{TUNNEL_NAME}.conf"));
+    std::fs::write(&conf, profile.trim()).map_err(|e| format!("প্রোফাইল সেভ করা যায়নি: {e}"))?;
+
+    let conf_arg = format!("\"{}\"", conf.to_string_lossy());
+    let code = tauri::async_runtime::spawn_blocking(move || {
+        run_elevated(&exe, &["/installtunnelservice".to_string(), conf_arg])
+    })
+    .await
+    .map_err(|_| "সংযোগের কাজটি মাঝপথে থেমে গেছে।".to_string())??;
+    if code == 1223 {
+        return Err("Windows অনুমতি (UAC) বাতিল করা হয়েছে, তাই VPN চালু হয়নি।".to_string());
+    }
+    // The tunnel service takes a moment to come up.
+    for _ in 0..20 {
+        if service_state() == "running" {
+            return Ok(vpn_status());
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    Err("VPN সার্ভিস চালু হতে পারেনি। WireGuard অ্যাপে UrontoVPN টানেলটি দেখে আবার চেষ্টা করুন।".to_string())
+}
+
+#[tauri::command]
+async fn vpn_disconnect() -> Result<VpnStatus, String> {
+    let exe = match wireguard_exe() {
+        Some(e) => e,
+        None => return Ok(vpn_status()),
+    };
+    if service_state() == "absent" {
+        return Ok(vpn_status());
+    }
+    let code = tauri::async_runtime::spawn_blocking(move || {
+        run_elevated(&exe, &["/uninstalltunnelservice".to_string(), TUNNEL_NAME.to_string()])
+    })
+    .await
+    .map_err(|_| "বন্ধ করার কাজটি মাঝপথে থেমে গেছে।".to_string())??;
+    if code == 1223 {
+        return Err("Windows অনুমতি (UAC) বাতিল করা হয়েছে, তাই VPN বন্ধ হয়নি।".to_string());
+    }
+    for _ in 0..20 {
+        if service_state() != "running" {
+            return Ok(vpn_status());
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    Err("VPN সার্ভিস বন্ধ হতে দেরি হচ্ছে, কিছুক্ষণ পর আবার দেখুন।".to_string())
+}
+
+// ----------------------------------------------------------------- update
+
+fn version_parts(v: &str) -> Vec<u64> {
+    v.trim()
+        .trim_start_matches('v')
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse::<u64>().unwrap_or(0))
+        .collect()
+}
+
+fn is_newer(latest: &str, current: &str) -> bool {
+    let (a, b) = (version_parts(latest), version_parts(current));
+    for i in 0..a.len().max(b.len()) {
+        let (x, y) = (a.get(i).copied().unwrap_or(0), b.get(i).copied().unwrap_or(0));
+        if x != y {
+            return x > y;
+        }
+    }
+    false
+}
+
+#[tauri::command]
+async fn check_update() -> Result<Value, String> {
+    let client = http_client()?;
+    let resp = client
+        .get(format!("https://api.github.com/repos/{GITHUB_REPO}/releases/latest"))
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+        .map_err(net_err)?;
+    if resp.status().as_u16() == 404 {
+        // Repo/release not published yet — say so honestly, not "up to date".
+        return Ok(json!({
+            "available": false,
+            "current": APP_VERSION,
+            "latest": Value::Null,
+            "note": "এখনো কোনো Release প্রকাশ হয়নি।"
+        }));
+    }
+    if !resp.status().is_success() {
+        return Err(format!("আপডেট দেখা যায়নি (HTTP {})।", resp.status().as_u16()));
+    }
+    let value: Value = resp
+        .json()
+        .await
+        .map_err(|_| "আপডেটের উত্তর পড়া যায়নি।".to_string())?;
+    let tag = value
+        .get("tag_name")
+        .and_then(|t| t.as_str())
+        .unwrap_or("")
+        .to_string();
+    let page = value
+        .get("html_url")
+        .and_then(|t| t.as_str())
+        .unwrap_or("")
+        .to_string();
+    let installer = value
+        .get("assets")
+        .and_then(|a| a.as_array())
+        .and_then(|assets| {
+            assets.iter().find_map(|a| {
+                let name = a.get("name")?.as_str()?.to_lowercase();
+                if name.ends_with(".exe") {
+                    a.get("browser_download_url")?.as_str().map(|s| s.to_string())
+                } else {
+                    None
+                }
+            })
+        })
+        .unwrap_or_default();
+    Ok(json!({
+        "available": is_newer(&tag, APP_VERSION),
+        "current": APP_VERSION,
+        "latest": tag,
+        "page_url": page,
+        "download_url": installer
+    }))
+}
+
+// ------------------------------------------------------------ misc / shell
+
+#[tauri::command]
+fn open_url(url: String) -> Result<(), String> {
+    // Whitelist: only ABS / GitHub release / WhatsApp / WireGuard official.
+    let allowed = [
+        "https://abs-computer.com/",
+        "https://github.com/abushaidsheik/uronto-desktop",
+        "https://wa.me/",
+        "https://www.wireguard.com/",
+    ];
+    if !allowed.iter().any(|p| url.starts_with(p)) {
+        return Err("এই লিংকটি অ্যাপ থেকে খোলা যাবে না।".to_string());
+    }
+    Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", &url])
+        .spawn()
+        .map_err(|e| format!("ব্রাউজার খোলা যায়নি: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn set_minimize_to_tray(state: State<'_, AppState>, enabled: bool) {
+    state.minimize_to_tray.store(enabled, Ordering::Relaxed);
+}
+
+#[cfg(windows)]
+fn autostart_key() -> Result<winreg::RegKey, String> {
+    winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
+        .open_subkey_with_flags(
+            r"Software\Microsoft\Windows\CurrentVersion\Run",
+            winreg::enums::KEY_READ | winreg::enums::KEY_WRITE,
+        )
+        .map_err(|e| format!("Windows সেটিংস পড়া যায়নি: {e}"))
+}
+
+#[tauri::command]
+fn get_autostart() -> bool {
+    #[cfg(windows)]
+    {
+        if let Ok(key) = autostart_key() {
+            return key.get_value::<String, _>("Uronto VPN").is_ok();
+        }
+    }
+    false
+}
+
+#[tauri::command]
+fn set_autostart(enabled: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let key = autostart_key()?;
+        if enabled {
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("অ্যাপের ঠিকানা পাওয়া যায়নি: {e}"))?;
+            key.set_value("Uronto VPN", &format!("\"{}\"", exe.to_string_lossy()))
+                .map_err(|e| format!("সেটিংস সেভ করা যায়নি: {e}"))?;
+        } else {
+            let _ = key.delete_value("Uronto VPN");
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = enabled;
+    Ok(())
+}
+
+#[tauri::command]
+fn app_version() -> &'static str {
+    APP_VERSION
+}
+
+// -------------------------------------------------------------------- run
+
+fn show_main(app: &tauri::AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .manage(AppState {
+            minimize_to_tray: AtomicBool::new(true),
+        })
+        .setup(|app| {
+            let show = MenuItem::with_id(app, "show", "Uronto VPN খুলুন", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "সম্পূর্ণ বন্ধ করুন", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show, &quit])?;
+            let icon = app
+                .default_window_icon()
+                .cloned()
+                .ok_or("app icon missing")?;
+            TrayIconBuilder::with_id("main-tray")
+                .icon(icon)
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .tooltip("Uronto VPN — Powered by ABS Computer")
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "show" => show_main(app),
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        show_main(tray.app_handle());
+                    }
+                })
+                .build(app)?;
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let state = window.state::<AppState>();
+                if state.minimize_to_tray.load(Ordering::Relaxed) {
+                    // Hide to tray; the WireGuard tunnel service is independent
+                    // and keeps running until the user disconnects.
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            login,
+            me,
+            packages,
+            logout,
+            has_session,
+            vpn_status,
+            vpn_connect,
+            vpn_disconnect,
+            check_update,
+            open_url,
+            set_minimize_to_tray,
+            get_autostart,
+            set_autostart,
+            app_version
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Uronto VPN");
+}
