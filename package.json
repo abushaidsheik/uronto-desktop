@@ -1,1 +1,1 @@
-{"description":"Uronto VPN for Windows — Powered by ABS Computer","devDependencies":{"@tauri-apps/cli":"^2.0.0"},"name":"uronto-desktop","private":true,"scripts":{"build":"tauri build --bundles nsis","dev":"tauri dev","tauri":"tauri"},"version":"0.1.0"}
+{"description":"Uronto VPN for Windows — Powered by ABS Computer","devDependencies":{"@tauri-apps/cli":"^2.0.0"},"name":"uronto-desktop","private":true,"scripts":{"build":"tauri build --bundles nsis","dev":"tauri dev","tauri":"tauri"},"version":"0.1.1"}

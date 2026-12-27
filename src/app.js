@@ -233,11 +233,32 @@ async function pollStatus() {
     /* status poll must never break the UI */
   }
 }
+let wgEnsuring = false;
+async function ensureWireguard() {
+  if (state.wireguardInstalled || wgEnsuring) return state.wireguardInstalled;
+  wgEnsuring = true;
+  $("wgText").innerHTML =
+    "VPN ইঞ্জিন (অফিসিয়াল WireGuard) বসানো হচ্ছে — Windows অনুমতি (UAC) চাইলে <b>Yes</b> দিন।";
+  $("wgRetryBtn").classList.add("hidden");
+  $("wgBanner").classList.remove("hidden");
+  try {
+    const s = await invoke("ensure_wireguard");
+    state.wireguardInstalled = !!s.wireguard_installed;
+    if (state.wireguardInstalled) toast("VPN ইঞ্জিন বসানো হয়ে গেছে।");
+  } catch (e) {
+    $("wgText").textContent = String(e);
+    $("wgRetryBtn").classList.remove("hidden");
+  } finally {
+    wgEnsuring = false;
+    renderVpn();
+  }
+  return state.wireguardInstalled;
+}
 async function toggleVpn() {
   if (state.busy) return;
   if (!state.connected) {
-    if (!state.wireguardInstalled) {
-      toast("আগে অফিসিয়াল WireGuard for Windows বসান, তারপর চালু করুন।");
+    if (!state.wireguardInstalled && !(await ensureWireguard())) {
+      toast("VPN ইঞ্জিন বসেনি — উপরের ব্যানার থেকে আবার চেষ্টা করুন।");
       return;
     }
     if (!state.order || !isActiveOrder(state.order)) {
@@ -316,7 +337,8 @@ async function init() {
   } else {
     showLogin();
   }
-  pollStatus();
+  await pollStatus();
+  if (!state.wireguardInstalled) ensureWireguard();
   setInterval(pollStatus, 5000);
   checkUpdate(false);
 }
@@ -361,6 +383,7 @@ document.querySelectorAll(".menu-item").forEach((b) =>
   b.addEventListener("click", () => showView(b.dataset.view))
 );
 $("powerBtn").addEventListener("click", toggleVpn);
+$("wgRetryBtn").addEventListener("click", ensureWireguard);
 $("refreshBtn").addEventListener("click", async () => {
   if (await refreshMe(false)) toast("তথ্য রিফ্রেশ হয়েছে।");
   pollStatus();

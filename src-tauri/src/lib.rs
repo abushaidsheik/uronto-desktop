@@ -28,6 +28,11 @@ use tauri::{
 const API_BASE: &str = "https://abs-computer.com/uronto-api.php";
 const GITHUB_REPO: &str = "abushaidsheik/uronto-desktop";
 const TUNNEL_NAME: &str = "UrontoVPN";
+/// Official WireGuard bootstrapper: selects the correct MSI for the
+/// architecture and validates signatures itself (wireguard.com enterprise
+/// docs). We additionally verify its Authenticode signature before running.
+const WG_INSTALLER_URL: &str =
+    "https://download.wireguard.com/windows-client/wireguard-installer.exe";
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub struct AppState {
@@ -273,6 +278,99 @@ fn run_elevated(exe: &PathBuf, args: &[String]) -> Result<i32, String> {
     Ok(status.code().unwrap_or(-1))
 }
 
+/// Verify the downloaded installer's Authenticode signature before running
+/// it elevated: status must be Valid and the signer must be WireGuard.
+fn verify_wireguard_signature(path: &PathBuf) -> Result<(), String> {
+    let script = format!(
+        "$s = Get-AuthenticodeSignature -FilePath '{}'; \
+         if ($s.Status -ne 'Valid') {{ exit 2 }}; \
+         if ($s.SignerCertificate.Subject -notmatch 'WireGuard') {{ exit 3 }}; \
+         exit 0",
+        path.to_string_lossy().replace('\'', "''")
+    );
+    let status = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .status()
+        .map_err(|e| format!("সিগনেচার যাচাই করা যায়নি: {e}"))?;
+    match status.code() {
+        Some(0) => Ok(()),
+        _ => Err(
+            "ডাউনলোড করা ফাইলের সিগনেচার যাচাই হয়নি, তাই বসানো হয়নি। আবার চেষ্টা করুন।"
+                .to_string(),
+        ),
+    }
+}
+
+/// Make sure the official WireGuard engine is present. If missing, download
+/// it from download.wireguard.com, verify its signature, and install it
+/// silently (one UAC prompt). The customer never downloads anything by hand.
+/// Failure is reported honestly; nothing is claimed installed until
+/// wireguard.exe actually exists.
+#[tauri::command]
+async fn ensure_wireguard(app: tauri::AppHandle) -> Result<VpnStatus, String> {
+    if wireguard_exe().is_some() {
+        return Ok(vpn_status());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(180))
+        .user_agent(format!("UrontoVPN-Windows/{APP_VERSION}"))
+        .build()
+        .map_err(|e| format!("সংযোগ তৈরি করা যায়নি: {e}"))?;
+    let resp = client
+        .get(WG_INSTALLER_URL)
+        .send()
+        .await
+        .map_err(|_| {
+            "VPN ইঞ্জিন ডাউনলোড করা যায়নি — ইন্টারনেট সংযোগ দেখে আবার চেষ্টা করুন।".to_string()
+        })?;
+    if !resp.status().is_success() {
+        return Err(format!(
+            "VPN ইঞ্জিন ডাউনলোড করা যায়নি (HTTP {})। আবার চেষ্টা করুন।",
+            resp.status().as_u16()
+        ));
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|_| "VPN ইঞ্জিন ডাউনলোড মাঝপথে থেমে গেছে। আবার চেষ্টা করুন।".to_string())?;
+    if bytes.len() < 100_000 {
+        return Err("ডাউনলোড করা ফাইলটি ঠিক মনে হচ্ছে না, বসানো হয়নি। আবার চেষ্টা করুন।".to_string());
+    }
+    let dir = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| format!("অ্যাপের ফোল্ডার পাওয়া যায়নি: {e}"))?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("ফোল্ডার তৈরি করা যায়নি: {e}"))?;
+    let installer = dir.join("wireguard-installer.exe");
+    std::fs::write(&installer, &bytes)
+        .map_err(|e| format!("ইনস্টলার সেভ করা যায়নি: {e}"))?;
+
+    let installer2 = installer.clone();
+    let code = tauri::async_runtime::spawn_blocking(move || {
+        verify_wireguard_signature(&installer2)?;
+        run_elevated(
+            &installer2,
+            &["/quiet".to_string(), "/DO_NOT_LAUNCH=1".to_string()],
+        )
+    })
+    .await
+    .map_err(|_| "ইঞ্জিন বসানোর কাজটি মাঝপথে থেমে গেছে।".to_string())??;
+    if code == 1223 {
+        return Err(
+            "Windows অনুমতি (UAC) বাতিল করা হয়েছে, তাই VPN ইঞ্জিন বসেনি। আবার চেষ্টা করে Yes দিন।"
+                .to_string(),
+        );
+    }
+    for _ in 0..60 {
+        if wireguard_exe().is_some() {
+            let _ = std::fs::remove_file(&installer);
+            return Ok(vpn_status());
+        }
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+    }
+    Err("VPN ইঞ্জিন বসানো শেষ হয়নি। আবার চেষ্টা করুন; বারবার হলে সাপোর্টে জানান।".to_string())
+}
+
 fn validate_profile(profile: &str) -> Result<(), String> {
     let lower = profile.to_lowercase();
     if !lower.contains("[interface]") || !lower.contains("[peer]") {
@@ -292,7 +390,7 @@ fn validate_profile(profile: &str) -> Result<(), String> {
 async fn vpn_connect(app: tauri::AppHandle, profile: String) -> Result<VpnStatus, String> {
     validate_profile(&profile)?;
     let exe = wireguard_exe().ok_or(
-        "এই কম্পিউটারে WireGuard বসানো নেই। আগে অফিসিয়াল WireGuard for Windows বসান, তারপর আবার চেষ্টা করুন।",
+        "VPN ইঞ্জিন এখনো বসেনি। উপরের ব্যানার থেকে আবার চেষ্টা করুন।",
     )?;
     if service_state() == "running" {
         return Ok(vpn_status());
@@ -568,6 +666,7 @@ pub fn run() {
             logout,
             has_session,
             vpn_status,
+            ensure_wireguard,
             vpn_connect,
             vpn_disconnect,
             check_update,
