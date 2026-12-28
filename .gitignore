@@ -5,4 +5,3 @@ src-tauri/gen/
 .DS_Store
 
 # Fetched + signature-verified at build time (build.rs), bundled in NSIS
-src-tauri/resources/wireguard-installer.exe
