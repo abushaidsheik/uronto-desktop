@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-/// Fetch the official WireGuard bootstrapper at build time so it can be
+/// Fetch the official WireGuard MSI packages at build time so they can be
 /// bundled inside our NSIS installer (owner rule: everything the app needs
 /// is installed together with the app). wireguard-windows is MIT-licensed,
 /// which permits redistribution with the copyright notice included
@@ -11,8 +11,17 @@ use std::path::PathBuf;
 /// broken on the CI image, hence WinVerifyTrust directly.)
 const FETCH_SCRIPT: &str = r#"
 $ErrorActionPreference = 'Stop'
-$dest = $args[0]
-Invoke-WebRequest -Uri 'https://download.wireguard.com/windows-client/wireguard-installer.exe' -OutFile $dest -UseBasicParsing
+$dir = $args[0]
+# Pinned version; bump deliberately. Full MSIs are bundled so the customer
+# PC never downloads anything (the bootstrapper's "Download Error" window
+# on the owner PC, v0.1.8, must never reach a customer).
+$files = @()
+foreach ($arch in @('amd64','arm64','x86')) {
+  $url = "https://download.wireguard.com/windows-client/wireguard-$arch-1.1.1.msi"
+  $dest = Join-Path $dir "wireguard-$arch.msi"
+  Invoke-WebRequest -Uri $url -OutFile $dest -UseBasicParsing
+  $files += $dest
+}
 # Authenticode verification via WinVerifyTrust (Get-AuthenticodeSignature's
 # module is broken on the CI image). Result 0 = signature valid + trusted.
 Add-Type -TypeDefinition @"
@@ -37,12 +46,14 @@ public static class Wvt {
   }
 }
 "@
-$result = [Wvt]::Verify($dest)
-Write-Output ("WINVERIFYTRUST=" + $result)
-if ($result -ne 0) { exit 2 }
-$cert = [System.Security.Cryptography.X509Certificates.X509Certificate]::CreateFromSignedFile($dest)
-Write-Output ("SIGNER=" + $cert.Subject)
-if ($cert.Subject -notmatch 'WireGuard') { exit 3 }
+foreach ($dest in $files) {
+  $result = [Wvt]::Verify($dest)
+  Write-Output ("WINVERIFYTRUST " + $dest + "=" + $result)
+  if ($result -ne 0) { exit 2 }
+  $cert = [System.Security.Cryptography.X509Certificates.X509Certificate]::CreateFromSignedFile($dest)
+  Write-Output ("SIGNER " + $dest + "=" + $cert.Subject)
+  if ($cert.Subject -notmatch 'WireGuard') { exit 3 }
+}
 exit 0
 "#;
 
@@ -50,7 +61,6 @@ fn fetch_wireguard_installer() {
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let resources = manifest_dir.join("resources");
     std::fs::create_dir_all(&resources).expect("create resources dir");
-    let dest = resources.join("wireguard-installer.exe");
 
     #[cfg(windows)]
     {
@@ -64,7 +74,7 @@ fn fetch_wireguard_installer() {
                 "Bypass",
                 "-File",
                 &script_path.to_string_lossy(),
-                &dest.to_string_lossy(),
+                &resources.to_string_lossy(),
             ])
             .output()
             .expect("run PowerShell to fetch WireGuard installer");
@@ -79,25 +89,32 @@ fn fetch_wireguard_installer() {
             println!("::error title=WireGuard bundle fetch failed::{detail}");
             panic!("WireGuard installer download/signature verification failed: {detail}");
         }
-        let bytes = std::fs::read(&dest).expect("read downloaded WireGuard installer");
-        assert!(
-            bytes.len() >= 10_000 && bytes.starts_with(b"MZ"),
-            "Downloaded WireGuard installer looks wrong ({} bytes); refusing to bundle it",
-            bytes.len()
-        );
-        println!(
-            "cargo:warning=Bundling official wireguard-installer.exe ({} bytes, signature verified)",
-            bytes.len()
-        );
+        for arch in ["amd64", "arm64", "x86"] {
+            let msi = resources.join(format!("wireguard-{arch}.msi"));
+            let bytes = std::fs::read(&msi).expect("read downloaded WireGuard MSI");
+            // MSI is an OLE compound file: D0 CF 11 E0.
+            assert!(
+                bytes.len() >= 1_000_000 && bytes.starts_with(&[0xD0, 0xCF, 0x11, 0xE0]),
+                "Downloaded WireGuard {arch} MSI looks wrong ({} bytes); refusing to bundle it",
+                bytes.len()
+            );
+            println!(
+                "cargo:warning=Bundling official wireguard-{arch}.msi ({} bytes, signature verified)",
+                bytes.len()
+            );
+        }
     }
 
     #[cfg(not(windows))]
     {
-        if !dest.exists() {
-            std::fs::write(&dest, b"placeholder - real file fetched on Windows CI\n")
-                .expect("write placeholder");
+        for arch in ["amd64", "arm64", "x86"] {
+            let msi = resources.join(format!("wireguard-{arch}.msi"));
+            if !msi.exists() {
+                std::fs::write(&msi, b"placeholder - real file fetched on Windows CI\n")
+                    .expect("write placeholder");
+            }
         }
-        println!("cargo:warning=Non-Windows build: WireGuard installer placeholder only");
+        println!("cargo:warning=Non-Windows build: WireGuard MSI placeholders only");
     }
 }
 

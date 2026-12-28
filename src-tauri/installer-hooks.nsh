@@ -2,8 +2,9 @@
 ; Owner rules: everything the app needs is installed together with the app,
 ; and WireGuard must never be visible (no window, tray icon or shortcut) —
 ; only Uronto VPN in front, tunnel service behind.
-; The official WireGuard bootstrapper (MIT-licensed, signature verified at
-; build time) is bundled as a resource. The elevated hide-wireguard.ps1
+; The official WireGuard MSI packages (amd64/arm64/x86, MIT-licensed,
+; signature verified at build time) are bundled as resources, so no
+; download happens on the customer PC and no download-error window can appear. The elevated hide-wireguard.ps1
 ; installs it silently if missing (DO_NOT_LAUNCH=1), disables the
 ; WireGuardManager service that launches the tray UI, and removes
 ; WireGuard shortcuts. The customer only approves one UAC prompt; if they
@@ -11,7 +12,7 @@
 
 !macro NSIS_HOOK_POSTINSTALL
   DetailPrint "Setting up VPN engine (hidden)..."
-  ExecShellWait "runas" "powershell.exe" "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File $\"$INSTDIR\resources\hide-wireguard.ps1$\" -Installer $\"$INSTDIR\resources\wireguard-installer.exe$\"" SW_HIDE $0
+  ExecShellWait "runas" "powershell.exe" "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File $\"$INSTDIR\resources\hide-wireguard.ps1$\" -InstallerDir $\"$INSTDIR\resources$\"" SW_HIDE $0
   DetailPrint "VPN engine setup finished (code $0)."
 !macroend
 

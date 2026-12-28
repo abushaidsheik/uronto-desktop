@@ -34,8 +34,6 @@ const TUNNEL_NAME: &str = "UrontoVPN";
 /// Official WireGuard bootstrapper: selects the correct MSI for the
 /// architecture and validates signatures itself (wireguard.com enterprise
 /// docs). We additionally verify its Authenticode signature before running.
-const WG_INSTALLER_URL: &str =
-    "https://download.wireguard.com/windows-client/wireguard-installer.exe";
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub struct AppState {
@@ -406,13 +404,12 @@ fn verify_wireguard_signature(path: &PathBuf) -> Result<(), String> {
 }
 
 /// Make sure the official WireGuard engine is present. Normally the NSIS
-/// installer already installed it from the bundled official bootstrapper
-/// during our own installation. As a backup (e.g. the customer cancelled
-/// the UAC prompt then), first try that same bundled copy, then download
-/// from download.wireguard.com; either way the signature is verified and
-/// installation is silent (one UAC prompt). The customer never downloads
-/// anything by hand. Failure is reported honestly; nothing is claimed
-/// installed until wireguard.exe actually exists.
+/// installer already installed it from the bundled official MSI during
+/// our own installation; this backup covers a cancelled UAC prompt then.
+/// The signature is verified and installation is silent (one UAC
+/// prompt). Nothing is downloaded on the customer PC. Failure is
+/// reported honestly; nothing is claimed installed until wireguard.exe
+/// actually exists.
 /// Owner rule: WireGuard must never be visible — no window, tray icon or
 /// shortcut, only Uronto VPN in front. Runs the bundled hide-wireguard.ps1
 /// elevated (disables the WireGuardManager service that launches the tray
@@ -448,90 +445,45 @@ async fn ensure_wireguard(app: tauri::AppHandle) -> Result<VpnStatus, String> {
     if wireguard_exe().is_some() {
         return Ok(vpn_status());
     }
-    // Backup 1: bundled official bootstrapper shipped inside our installer.
-    if let Ok(resource_dir) = app.path().resource_dir() {
-        let bundled = resource_dir.join("resources").join("wireguard-installer.exe");
-        let looks_real = std::fs::read(&bundled)
-            .map(|b| b.len() >= 10_000 && b.starts_with(b"MZ"))
-            .unwrap_or(false);
-        if looks_real {
-            let bundled2 = bundled.clone();
-            let attempt = tauri::async_runtime::spawn_blocking(move || {
-                verify_wireguard_signature(&bundled2)?;
-                run_elevated(
-                    &bundled2,
-                    &["/quiet".to_string(), "/DO_NOT_LAUNCH=1".to_string()],
-                )
-            })
-            .await;
-            if let Ok(Ok(code)) = attempt {
-                if code == 1223 {
-                    return Err(
-                        "Windows অনুমতি (UAC) বাতিল করা হয়েছে, তাই VPN ইঞ্জিন বসেনি। আবার চেষ্টা করে Yes দিন।"
-                            .to_string(),
-                    );
-                }
-                for _ in 0..60 {
-                    if wireguard_exe().is_some() {
-                        hide_wireguard_ui(&app).await;
-                        return Ok(vpn_status());
-                    }
-                    tokio::time::sleep(Duration::from_millis(1000)).await;
-                }
-            }
-            // Bundled attempt did not produce the engine; fall through to
-            // the download path below instead of giving up.
-        }
-    }
-    // Backup 2: download the official bootstrapper.
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(180))
-        .user_agent(format!("UrontoVPN-Windows/{APP_VERSION}"))
-        .build()
-        .map_err(|e| format!("সংযোগ তৈরি করা যায়নি: {e}"))?;
-    let resp = client
-        .get(WG_INSTALLER_URL)
-        .send()
-        .await
-        .map_err(|_| {
-            "VPN ইঞ্জিন ডাউনলোড করা যায়নি — ইন্টারনেট সংযোগ দেখে আবার চেষ্টা করুন।".to_string()
-        })?;
-    if !resp.status().is_success() {
-        return Err(format!(
-            "VPN ইঞ্জিন ডাউনলোড করা যায়নি (HTTP {})। আবার চেষ্টা করুন।",
-            resp.status().as_u16()
-        ));
-    }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|_| "VPN ইঞ্জিন ডাউনলোড মাঝপথে থেমে গেছে। আবার চেষ্টা করুন।".to_string())?;
-    // The official wireguard-installer.exe is a tiny bootstrapper (~86 KB):
-    // it selects the right MSI for the architecture, validates signatures,
-    // downloads and installs it. A 100 KB minimum rejected the real file,
-    // so sanity-check the PE ("MZ") header and a small floor instead; the
-    // Authenticode verification below is the real gate.
-    if bytes.len() < 10_000 || !bytes.starts_with(b"MZ") {
-        return Err(format!(
-            "ডাউনলোড করা ফাইলটি ঠিক মনে হচ্ছে না ({} bytes), বসানো হয়নি। আবার চেষ্টা করুন।",
-            bytes.len()
-        ));
-    }
-    let dir = app
+    // Bundled official MSI for this architecture, shipped inside our
+    // installer. No download ever happens on the customer PC, so the
+    // bootstrapper's "Download Error" window (owner PC, v0.1.8) cannot
+    // appear. Normally the NSIS installer already installed it; this is
+    // the backup for a cancelled UAC prompt during installation.
+    let arch = if cfg!(target_arch = "aarch64") {
+        "arm64"
+    } else if cfg!(target_arch = "x86") {
+        "x86"
+    } else {
+        "amd64"
+    };
+    let resource_dir = app
         .path()
-        .app_local_data_dir()
+        .resource_dir()
         .map_err(|e| format!("অ্যাপের ফোল্ডার পাওয়া যায়নি: {e}"))?;
-    std::fs::create_dir_all(&dir).map_err(|e| format!("ফোল্ডার তৈরি করা যায়নি: {e}"))?;
-    let installer = dir.join("wireguard-installer.exe");
-    std::fs::write(&installer, &bytes)
-        .map_err(|e| format!("ইনস্টলার সেভ করা যায়নি: {e}"))?;
-
-    let installer2 = installer.clone();
+    let msi = resource_dir
+        .join("resources")
+        .join(format!("wireguard-{arch}.msi"));
+    let looks_real = std::fs::read(&msi)
+        .map(|b| b.len() >= 1_000_000 && b.starts_with(&[0xD0, 0xCF, 0x11, 0xE0]))
+        .unwrap_or(false);
+    if !looks_real {
+        return Err(
+            "VPN ইঞ্জিনের ফাইল অ্যাপের ভিতরে পাওয়া যায়নি। অ্যাপটি আবার ইনস্টল করুন; বারবার হলে সাপোর্টে জানান।"
+                .to_string(),
+        );
+    }
     let code = tauri::async_runtime::spawn_blocking(move || {
-        verify_wireguard_signature(&installer2)?;
+        verify_wireguard_signature(&msi)?;
         run_elevated(
-            &installer2,
-            &["/quiet".to_string(), "/DO_NOT_LAUNCH=1".to_string()],
+            &PathBuf::from("msiexec.exe"),
+            &[
+                "/i".to_string(),
+                msi.to_string_lossy().to_string(),
+                "/quiet".to_string(),
+                "/norestart".to_string(),
+                "DO_NOT_LAUNCH=1".to_string(),
+            ],
         )
     })
     .await
@@ -544,7 +496,6 @@ async fn ensure_wireguard(app: tauri::AppHandle) -> Result<VpnStatus, String> {
     }
     for _ in 0..60 {
         if wireguard_exe().is_some() {
-            let _ = std::fs::remove_file(&installer);
             hide_wireguard_ui(&app).await;
             return Ok(vpn_status());
         }

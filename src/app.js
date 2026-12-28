@@ -337,6 +337,10 @@ function setSwitch(el, on) {
 }
 
 async function init() {
+  // Show the login screen immediately: both views start hidden, so if the
+  // session check below hangs (e.g. network through a leftover tunnel),
+  // the customer must never stare at a blank window (owner PC, v0.1.8).
+  showLogin();
   applyTheme(localStorage.getItem("uronto-theme") || "system");
   try {
     const v = await invoke("app_version");
@@ -352,9 +356,18 @@ async function init() {
 
   let hasSession = false;
   try {
-    hasSession = await invoke("has_session");
+    hasSession = await Promise.race([
+      invoke("has_session"),
+      new Promise((r) => setTimeout(() => r(false), 8000)),
+    ]);
   } catch (_) {}
-  if (hasSession && (await refreshMe(true))) {
+  const sessionOk =
+    hasSession &&
+    (await Promise.race([
+      refreshMe(true),
+      new Promise((r) => setTimeout(() => r(false), 12000)),
+    ]));
+  if (sessionOk) {
     showApp();
   } else {
     showLogin();
@@ -477,4 +490,5 @@ $("updateClose").addEventListener("click", () =>
   $("updateBanner").classList.add("hidden")
 );
 
-init();
+window.addEventListener("error", () => { try { showLogin(); } catch (_) {} });
+init().catch(() => { try { showLogin(); } catch (_) {} });

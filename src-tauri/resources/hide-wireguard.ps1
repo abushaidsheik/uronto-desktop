@@ -1,14 +1,14 @@
 # Uronto VPN: WireGuard must never be visible to the customer.
 # Run elevated (one UAC Yes) from our installer / app backup path.
-# - Installs the bundled official WireGuard silently if missing
-#   (DO_NOT_LAUNCH=1 suppresses its UI after installation).
+# - Installs the bundled official WireGuard MSI silently if missing
+#   (no download, DO_NOT_LAUNCH=1 suppresses its UI after installation).
 # - Stops + disables the WireGuardManager service: that service is what
 #   launches the WireGuard tray UI for Administrators. Tunnel services
 #   (WireGuardTunnel$...) are independent and keep working.
 # - Removes WireGuard shortcuts (Desktop + Start Menu, public and user).
 # - Kills any WireGuard UI process in a user session (SessionId -ne 0);
 #   tunnel/manager services run in session 0 and are not touched here.
-param([string]$Installer = "")
+param([string]$InstallerDir = "")
 
 $ErrorActionPreference = "SilentlyContinue"
 
@@ -18,8 +18,17 @@ foreach ($p in @("$env:ProgramFiles\WireGuard\wireguard.exe",
     if ($p -and (Test-Path $p)) { $wgExe = $p; break }
 }
 
-if (-not $wgExe -and $Installer -and (Test-Path $Installer)) {
-    Start-Process -FilePath $Installer -ArgumentList "/quiet", "/DO_NOT_LAUNCH=1" -Wait -WindowStyle Hidden
+# Bundled official MSI (no download on the customer PC, so no
+# bootstrapper "Download Error" window can ever appear).
+$arch = $env:PROCESSOR_ARCHITECTURE
+$msiName = switch ($arch) {
+    "ARM64" { "wireguard-arm64.msi" }
+    "x86"   { "wireguard-x86.msi" }
+    default { "wireguard-amd64.msi" }
+}
+$msi = if ($InstallerDir) { Join-Path $InstallerDir $msiName } else { "" }
+if (-not $wgExe -and $msi -and (Test-Path $msi)) {
+    Start-Process -FilePath "msiexec.exe" -ArgumentList "/i", "`"$msi`"", "/quiet", "/norestart", "DO_NOT_LAUNCH=1" -Wait -WindowStyle Hidden
     foreach ($p in @("$env:ProgramFiles\WireGuard\wireguard.exe",
                      "${env:ProgramFiles(x86)}\WireGuard\wireguard.exe")) {
         if ($p -and (Test-Path $p)) { $wgExe = $p; break }

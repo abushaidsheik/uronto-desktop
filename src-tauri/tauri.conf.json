@@ -47,7 +47,9 @@
       }
     },
     "resources": {
-      "resources/wireguard-installer.exe": "resources/wireguard-installer.exe",
+      "resources/wireguard-amd64.msi": "resources/wireguard-amd64.msi",
+      "resources/wireguard-arm64.msi": "resources/wireguard-arm64.msi",
+      "resources/wireguard-x86.msi": "resources/wireguard-x86.msi",
       "resources/WIREGUARD-LICENSE.txt": "resources/WIREGUARD-LICENSE.txt",
       "resources/hide-wireguard.ps1": "resources/hide-wireguard.ps1",
       "resources/remove-tunnel.ps1": "resources/remove-tunnel.ps1"
