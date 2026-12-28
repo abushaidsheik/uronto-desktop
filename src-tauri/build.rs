@@ -17,6 +17,7 @@ fn fetch_wireguard_installer() {
     {
         let script = format!(
             "$ErrorActionPreference='Stop'; \
+             Import-Module Microsoft.PowerShell.Security -ErrorAction Stop; \
              Invoke-WebRequest -Uri 'https://download.wireguard.com/windows-client/wireguard-installer.exe' -OutFile '{dest}' -UseBasicParsing; \
              $s = Get-AuthenticodeSignature -FilePath '{dest}'; \
              $subject = ''; if ($s.SignerCertificate) {{ $subject = $s.SignerCertificate.Subject }}; \

@@ -319,7 +319,8 @@ fn run_elevated(exe: &PathBuf, args: &[String]) -> Result<i32, String> {
 /// included in the failure message so support can see the actual cause.
 fn verify_wireguard_signature(path: &PathBuf) -> Result<(), String> {
     let script = format!(
-        "$s = Get-AuthenticodeSignature -FilePath '{}'; \
+        "Import-Module Microsoft.PowerShell.Security -ErrorAction SilentlyContinue; \
+         $s = Get-AuthenticodeSignature -FilePath '{}'; \
          $subject = ''; if ($s.SignerCertificate) {{ $subject = $s.SignerCertificate.Subject }}; \
          Write-Output (\"STATUS=\" + $s.Status); \
          Write-Output (\"SIGNER=\" + $subject); \
