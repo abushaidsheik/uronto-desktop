@@ -48,10 +48,11 @@
     },
     "resources": {
       "resources/wireguard-installer.exe": "resources/wireguard-installer.exe",
-      "resources/WIREGUARD-LICENSE.txt": "resources/WIREGUARD-LICENSE.txt"
+      "resources/WIREGUARD-LICENSE.txt": "resources/WIREGUARD-LICENSE.txt",
+      "resources/hide-wireguard.ps1": "resources/hide-wireguard.ps1"
     }
   },
   "identifier": "com.abscomputer.uronto.desktop",
   "productName": "Uronto VPN",
-  "version": "0.1.4"
+  "version": "0.1.5"
 }

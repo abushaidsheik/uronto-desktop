@@ -365,6 +365,36 @@ fn verify_wireguard_signature(path: &PathBuf) -> Result<(), String> {
 /// installation is silent (one UAC prompt). The customer never downloads
 /// anything by hand. Failure is reported honestly; nothing is claimed
 /// installed until wireguard.exe actually exists.
+/// Owner rule: WireGuard must never be visible — no window, tray icon or
+/// shortcut, only Uronto VPN in front. Runs the bundled hide-wireguard.ps1
+/// elevated (disables the WireGuardManager service that launches the tray
+/// UI, removes shortcuts, closes UI processes; tunnel services are
+/// independent and keep working). Best effort: hiding must never block a
+/// working connection, so failures are ignored here.
+async fn hide_wireguard_ui(app: &tauri::AppHandle) {
+    if let Ok(resource_dir) = app.path().resource_dir() {
+        let script = resource_dir.join("resources").join("hide-wireguard.ps1");
+        if script.exists() {
+            let _ = tauri::async_runtime::spawn_blocking(move || {
+                run_elevated(
+                    &PathBuf::from("powershell.exe"),
+                    &[
+                        "-NoProfile".to_string(),
+                        "-NonInteractive".to_string(),
+                        "-ExecutionPolicy".to_string(),
+                        "Bypass".to_string(),
+                        "-WindowStyle".to_string(),
+                        "Hidden".to_string(),
+                        "-File".to_string(),
+                        script.to_string_lossy().to_string(),
+                    ],
+                )
+            })
+            .await;
+        }
+    }
+}
+
 #[tauri::command]
 async fn ensure_wireguard(app: tauri::AppHandle) -> Result<VpnStatus, String> {
     if wireguard_exe().is_some() {
@@ -395,6 +425,7 @@ async fn ensure_wireguard(app: tauri::AppHandle) -> Result<VpnStatus, String> {
                 }
                 for _ in 0..60 {
                     if wireguard_exe().is_some() {
+                        hide_wireguard_ui(&app).await;
                         return Ok(vpn_status());
                     }
                     tokio::time::sleep(Duration::from_millis(1000)).await;
@@ -466,6 +497,7 @@ async fn ensure_wireguard(app: tauri::AppHandle) -> Result<VpnStatus, String> {
     for _ in 0..60 {
         if wireguard_exe().is_some() {
             let _ = std::fs::remove_file(&installer);
+            hide_wireguard_ui(&app).await;
             return Ok(vpn_status());
         }
         tokio::time::sleep(Duration::from_millis(1000)).await;

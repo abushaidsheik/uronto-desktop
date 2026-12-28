@@ -33,6 +33,10 @@ Frontend vanilla HTML/CSS/JS (কোনো bundler নেই) — Android design
   না বসলে অ্যাপ প্রথম চালুতে bundle করা কপি থেকে, তাও না হলে অফিসিয়াল
   ডাউনলোড করে নিজে বসিয়ে নেয় — কাস্টমার আলাদা কিছু নামায় না, ভুয়া
   "চালু হয়েছে"ও বলে না।
+- **WireGuard কখনো দেখা যাবে না (v0.1.5):** silent install
+  (`DO_NOT_LAUNCH=1`), ট্রে UI চালানো `WireGuardManager` সার্ভিস বন্ধ ও
+  disabled, Desktop/Start Menu শর্টকাট মোছা, UI প্রসেস বন্ধ — সামনে
+  শুধু Uronto VPN, পেছনে tunnel service।
 - প্রোফাইল আসে API `action=me`-এর অর্ডারের `profile` থেকে; `.conf`
   সেভ হয় per-user app data ফোল্ডারে (`UrontoVPN.conf`)। নেটওয়ার্ক থেকে
   আসা প্রোফাইলে `PostUp/PostDown` জাতীয় কমান্ড-নির্দেশ থাকলে অ্যাপ
