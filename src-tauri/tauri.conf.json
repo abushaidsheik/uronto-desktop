@@ -49,7 +49,8 @@
     "resources": {
       "resources/wireguard-installer.exe": "resources/wireguard-installer.exe",
       "resources/WIREGUARD-LICENSE.txt": "resources/WIREGUARD-LICENSE.txt",
-      "resources/hide-wireguard.ps1": "resources/hide-wireguard.ps1"
+      "resources/hide-wireguard.ps1": "resources/hide-wireguard.ps1",
+      "resources/remove-tunnel.ps1": "resources/remove-tunnel.ps1"
     }
   },
   "identifier": "com.abscomputer.uronto.desktop",
