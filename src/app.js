@@ -53,7 +53,7 @@ function isActiveOrder(o) {
   );
 }
 function hasProfile(o) {
-  const p = String((o && o.profile) || "");
+  const p = String((o && (o.profile_conf || o.profile)) || "");
   return p.toLowerCase().includes("[interface]") && p.toLowerCase().includes("[peer]");
 }
 function bnNum(n) {
@@ -97,7 +97,7 @@ function renderMe(me) {
   const user = me.user || {};
   state.user = user;
   const orders = Array.isArray(me.orders) ? me.orders : [];
-  state.order = orders.find(isActiveOrder) || orders[0] || null;
+  state.order = me.current || orders.find(isActiveOrder) || orders[0] || null;
   const o = state.order || {};
 
   const name = user.name || user.full_name || "ব্যবহারকারী";
@@ -108,7 +108,7 @@ function renderMe(me) {
   $("accPhone").textContent = user.phone || user.mobile || "—";
   $("accEmail").textContent = user.email || "—";
 
-  const pkg = o.package_name || o.package || "কোনো প্যাকেজ নেই";
+  const pkg = o.package_name_bn || o.package_name || o.package || "কোনো প্যাকেজ নেই";
   const days = o.days_left != null && o.days_left !== "" ? Number(o.days_left) : null;
   $("planName").textContent = pkg;
   $("planDays").textContent =
@@ -153,26 +153,29 @@ async function loadPackages() {
     }
     grid.innerHTML = "";
     list.forEach((p) => {
-      const feats = Array.isArray(p.features)
-        ? p.features
-        : String(p.features || "").split(/[\n,]/).map((s) => s.trim()).filter(Boolean);
-      const price = p.offer_price || p.price || "";
+      const feats = Array.isArray(p.features_bn) && p.features_bn.length
+        ? p.features_bn
+        : Array.isArray(p.features)
+          ? p.features
+          : String(p.features || "").split(/[\n,]/).map((s) => s.trim()).filter(Boolean);
+      const price = p.final_price_bdt || p.offer_price_bdt || p.price_bdt || p.offer_price || p.price || "";
+      const regular = p.price_bdt || p.price || "";
       const card = document.createElement("div");
       card.className = "pkg";
       card.innerHTML =
-        (p.badge ? '<span class="badge"></span>' : "") +
+        ((p.badge_bn || p.badge) ? '<span class="badge"></span>' : "") +
         "<h3></h3><div class='days'></div>" +
         "<div class='price'></div>" +
-        (p.offer_price && p.price && p.offer_price !== p.price
+        (regular && price && String(regular) !== String(price)
           ? "<span class='old'></span>"
           : "") +
         "<ul></ul><button class='btn-primary'>কিনুন / রিনিউ</button>";
-      if (p.badge) card.querySelector(".badge").textContent = p.badge;
+      const badge = p.badge_bn || p.badge; if (badge) card.querySelector(".badge").textContent = badge;
       card.querySelector("h3").textContent = p.name_bn || p.name_en || p.name || "প্যাকেজ";
-      card.querySelector(".days").textContent = p.days ? bnNum(p.days) + " দিন" : "";
+      card.querySelector(".days").textContent = p.duration_bn || (p.days ? bnNum(p.days) + " দিন" : "");
       card.querySelector(".price").textContent = price ? "৳" + bnNum(price) : "";
       const old = card.querySelector(".old");
-      if (old) old.textContent = "৳" + bnNum(p.price);
+      if (old) old.textContent = "৳" + bnNum(regular);
       const ul = card.querySelector("ul");
       feats.forEach((f) => {
         const li = document.createElement("li");
@@ -275,7 +278,7 @@ async function toggleVpn() {
   try {
     const s = state.connected
       ? await invoke("vpn_disconnect")
-      : await invoke("vpn_connect", { profile: state.order.profile });
+      : await invoke("vpn_connect", { profile: state.order.profile_conf || state.order.profile });
     state.connected = !!s.connected;
     state.wireguardInstalled = !!s.wireguard_installed;
     toast(state.connected ? "VPN চালু হয়েছে — বাংলাদেশ সংযোগে আছেন।" : "VPN বন্ধ করা হয়েছে।");
@@ -339,7 +342,7 @@ async function init() {
   }
   await pollStatus();
   if (!state.wireguardInstalled) ensureWireguard();
-  setInterval(pollStatus, 5000);
+  setInterval(pollStatus, 10000);
   checkUpdate(false);
 }
 
@@ -358,11 +361,15 @@ $("loginBtn").addEventListener("click", async () => {
   try {
     await invoke("login", { identifier: id, password: pw });
     $("loginPw").value = "";
-    if (await refreshMe(false)) {
-      showApp();
-      toast("লগইন হয়েছে। Uronto VPN-এ স্বাগতম।");
-      checkUpdate(false);
+    // Login itself succeeded (token issued). Even with no package/order,
+    // or if the profile refresh hiccups, enter the app and say why.
+    showApp();
+    toast("লগইন হয়েছে। Uronto VPN-এ স্বাগতম।");
+    if (!(await refreshMe(false))) {
+      toast("লগইন হয়েছে, কিন্তু অ্যাকাউন্টের তথ্য এখন আসেনি — রিফ্রেশ চাপুন।");
     }
+    pollStatus();
+    checkUpdate(false);
   } catch (e) {
     err.textContent = String(e);
     err.classList.remove("hidden");

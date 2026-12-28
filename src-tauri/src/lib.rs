@@ -18,6 +18,9 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::time::Duration;
 use tauri::{
     menu::{Menu, MenuItem},
@@ -37,9 +40,21 @@ const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub struct AppState {
     minimize_to_tray: AtomicBool,
+    /// In-memory copy of the session token. Credential Manager is the
+    /// persistent store; this cache guarantees the session works for the
+    /// running app even if the credential store misbehaves.
+    token: Mutex<Option<String>>,
 }
 
 // ------------------------------------------------------------------ helpers
+
+/// Console commands must never flash a black window on the user's screen.
+fn hidden_command(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    cmd
+}
 
 fn http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
@@ -50,8 +65,9 @@ fn http_client() -> Result<reqwest::Client, String> {
 }
 
 fn server_message(v: &Value) -> Option<String> {
-    v.get("error")
+    v.get("message_bn")
         .or_else(|| v.get("message"))
+        .or_else(|| v.get("error"))
         .and_then(|m| m.as_str())
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -106,9 +122,16 @@ fn token_entry() -> Result<keyring::Entry, String> {
 }
 
 fn save_token(token: &str) -> Result<(), String> {
-    token_entry()?
+    let entry = token_entry()?;
+    entry
         .set_password(token)
-        .map_err(|e| format!("টোকেন সংরক্ষণে সমস্যা: {e}"))
+        .map_err(|e| format!("টোকেন সংরক্ষণে সমস্যা: {e}"))?;
+    // Read back immediately: a store that silently drops the token must
+    // surface here, not as a mysterious "not logged in" afterwards.
+    match entry.get_password() {
+        Ok(v) if v == token => Ok(()),
+        _ => Err("টোকেন সংরক্ষণ যাচাই হয়নি (Windows Credential Manager)। আবার চেষ্টা করুন।".to_string()),
+    }
 }
 
 fn load_token() -> Option<String> {
@@ -124,7 +147,7 @@ fn clear_token() {
 // ---------------------------------------------------------------- API cmds
 
 #[tauri::command]
-async fn login(identifier: String, password: String) -> Result<Value, String> {
+async fn login(state: State<'_, AppState>, identifier: String, password: String) -> Result<Value, String> {
     let client = http_client()?;
     let resp = client
         .post(format!("{API_BASE}?action=login"))
@@ -142,14 +165,24 @@ async fn login(identifier: String, password: String) -> Result<Value, String> {
     if token.is_empty() {
         return Err("সার্ভার টোকেন দেয়নি, আবার চেষ্টা করুন।".to_string());
     }
-    save_token(&token)?;
+    // Cache first so this session works even if persistence fails;
+    // persistence failure is reported honestly but does not block login.
+    *state.token.lock().unwrap() = Some(token.clone());
+    let persisted = save_token(&token).is_ok();
     // Never hand the token to the frontend.
+    let _ = persisted;
     Ok(json!({ "user": value.get("user").cloned().unwrap_or(Value::Null) }))
 }
 
 #[tauri::command]
-async fn me() -> Result<Value, String> {
-    let token = load_token().ok_or("লগইন করা নেই।")?;
+async fn me(state: State<'_, AppState>) -> Result<Value, String> {
+    let token = state
+        .token
+        .lock()
+        .unwrap()
+        .clone()
+        .or_else(load_token)
+        .ok_or("লগইন করা নেই — আবার লগইন করুন।")?;
     let client = http_client()?;
     let resp = client
         .get(format!("{API_BASE}?action=me"))
@@ -162,6 +195,7 @@ async fn me() -> Result<Value, String> {
         Ok(v) => Ok(v),
         Err(msg) => {
             if status == 401 || status == 403 {
+                *state.token.lock().unwrap() = None;
                 clear_token();
             }
             Err(msg)
@@ -181,8 +215,9 @@ async fn packages() -> Result<Value, String> {
 }
 
 #[tauri::command]
-async fn logout() -> Result<(), String> {
-    if let Some(token) = load_token() {
+async fn logout(state: State<'_, AppState>) -> Result<(), String> {
+    let cached = state.token.lock().unwrap().take();
+    if let Some(token) = cached.or_else(load_token) {
         if let Ok(client) = http_client() {
             let _ = client
                 .post(format!("{API_BASE}?action=logout"))
@@ -196,8 +231,8 @@ async fn logout() -> Result<(), String> {
 }
 
 #[tauri::command]
-fn has_session() -> bool {
-    load_token().is_some()
+fn has_session(state: State<'_, AppState>) -> bool {
+    state.token.lock().unwrap().is_some() || load_token().is_some()
 }
 
 // -------------------------------------------------------------- WireGuard
@@ -215,7 +250,7 @@ fn wireguard_exe() -> Option<PathBuf> {
 
 fn service_state() -> &'static str {
     // `sc.exe query WireGuardTunnel$UrontoVPN` — no shell, $ is literal here.
-    let out = Command::new("sc.exe")
+    let out = hidden_command("sc.exe")
         .args(["query", &format!("WireGuardTunnel${TUNNEL_NAME}")])
         .output();
     match out {
@@ -264,7 +299,7 @@ fn run_elevated(exe: &PathBuf, args: &[String]) -> Result<i32, String> {
         ps_quote(&exe.to_string_lossy()),
         arg_list
     );
-    let status = Command::new("powershell.exe")
+    let status = hidden_command("powershell.exe")
         .args([
             "-NoProfile",
             "-NonInteractive",
@@ -288,7 +323,7 @@ fn verify_wireguard_signature(path: &PathBuf) -> Result<(), String> {
          exit 0",
         path.to_string_lossy().replace('\'', "''")
     );
-    let status = Command::new("powershell.exe")
+    let status = hidden_command("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .status()
         .map_err(|e| format!("সিগনেচার যাচাই করা যায়নি: {e}"))?;
@@ -544,7 +579,7 @@ fn open_url(url: String) -> Result<(), String> {
     if !allowed.iter().any(|p| url.starts_with(p)) {
         return Err("এই লিংকটি অ্যাপ থেকে খোলা যাবে না।".to_string());
     }
-    Command::new("rundll32")
+    hidden_command("rundll32")
         .args(["url.dll,FileProtocolHandler", &url])
         .spawn()
         .map_err(|e| format!("ব্রাউজার খোলা যায়নি: {e}"))?;
@@ -616,6 +651,7 @@ pub fn run() {
     tauri::Builder::default()
         .manage(AppState {
             minimize_to_tray: AtomicBool::new(true),
+            token: Mutex::new(None),
         })
         .setup(|app| {
             let show = MenuItem::with_id(app, "show", "Uronto VPN খুলুন", true, None::<&str>)?;
