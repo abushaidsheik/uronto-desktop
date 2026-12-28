@@ -27,7 +27,7 @@ fn fetch_wireguard_installer() {
              exit 0",
             dest = dest.to_string_lossy().replace('\'', "''")
         );
-        let status = std::process::Command::new("powershell.exe")
+        let output = std::process::Command::new("powershell.exe")
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -36,13 +36,18 @@ fn fetch_wireguard_installer() {
                 "-Command",
                 &script,
             ])
-            .status()
+            .output()
             .expect("run PowerShell to fetch WireGuard installer");
-        assert!(
-            status.success(),
-            "WireGuard installer download/signature verification failed (code {:?}); refusing to bundle it",
-            status.code()
-        );
+        if !output.status.success() {
+            let detail = format!(
+                "code={:?} stdout={} stderr={}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stdout).trim(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+            println!("::error title=WireGuard bundle fetch failed::{detail}");
+            panic!("WireGuard installer download/signature verification failed: {detail}");
+        }
         let bytes = std::fs::read(&dest).expect("read downloaded WireGuard installer");
         assert!(
             bytes.len() >= 10_000 && bytes.starts_with(b"MZ"),
