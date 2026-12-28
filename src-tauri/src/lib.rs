@@ -314,25 +314,46 @@ fn run_elevated(exe: &PathBuf, args: &[String]) -> Result<i32, String> {
 }
 
 /// Verify the downloaded installer's Authenticode signature before running
-/// it elevated: status must be Valid and the signer must be WireGuard.
+/// it elevated: status must be Valid and the signer subject must contain
+/// WireGuard (official signer: WireGuard LLC). The real status/signer are
+/// included in the failure message so support can see the actual cause.
 fn verify_wireguard_signature(path: &PathBuf) -> Result<(), String> {
     let script = format!(
         "$s = Get-AuthenticodeSignature -FilePath '{}'; \
+         $subject = ''; if ($s.SignerCertificate) {{ $subject = $s.SignerCertificate.Subject }}; \
+         Write-Output (\"STATUS=\" + $s.Status); \
+         Write-Output (\"SIGNER=\" + $subject); \
          if ($s.Status -ne 'Valid') {{ exit 2 }}; \
-         if ($s.SignerCertificate.Subject -notmatch 'WireGuard') {{ exit 3 }}; \
+         if ($subject -notmatch 'WireGuard') {{ exit 3 }}; \
          exit 0",
         path.to_string_lossy().replace('\'', "''")
     );
-    let status = hidden_command("powershell.exe")
+    let output = hidden_command("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .status()
+        .output()
         .map_err(|e| format!("সিগনেচার যাচাই করা যায়নি: {e}"))?;
-    match status.code() {
+    match output.status.code() {
         Some(0) => Ok(()),
-        _ => Err(
-            "ডাউনলোড করা ফাইলের সিগনেচার যাচাই হয়নি, তাই বসানো হয়নি। আবার চেষ্টা করুন।"
-                .to_string(),
-        ),
+        code => {
+            let detail = String::from_utf8_lossy(&output.stdout)
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let stderr = stderr.trim();
+            let extra = if !detail.is_empty() {
+                format!(" ({detail})")
+            } else if !stderr.is_empty() {
+                format!(" ({})", stderr.chars().take(200).collect::<String>())
+            } else {
+                format!(" (code {})", code.unwrap_or(-1))
+            };
+            Err(format!(
+                "ডাউনলোড করা ফাইলের সিগনেচার যাচাই হয়নি{extra}, তাই বসানো হয়নি। আবার চেষ্টা করুন।"
+            ))
+        }
     }
 }
 
@@ -368,8 +389,16 @@ async fn ensure_wireguard(app: tauri::AppHandle) -> Result<VpnStatus, String> {
         .bytes()
         .await
         .map_err(|_| "VPN ইঞ্জিন ডাউনলোড মাঝপথে থেমে গেছে। আবার চেষ্টা করুন।".to_string())?;
-    if bytes.len() < 100_000 {
-        return Err("ডাউনলোড করা ফাইলটি ঠিক মনে হচ্ছে না, বসানো হয়নি। আবার চেষ্টা করুন।".to_string());
+    // The official wireguard-installer.exe is a tiny bootstrapper (~86 KB):
+    // it selects the right MSI for the architecture, validates signatures,
+    // downloads and installs it. A 100 KB minimum rejected the real file,
+    // so sanity-check the PE ("MZ") header and a small floor instead; the
+    // Authenticode verification below is the real gate.
+    if bytes.len() < 10_000 || !bytes.starts_with(b"MZ") {
+        return Err(format!(
+            "ডাউনলোড করা ফাইলটি ঠিক মনে হচ্ছে না ({} bytes), বসানো হয়নি। আবার চেষ্টা করুন।",
+            bytes.len()
+        ));
     }
     let dir = app
         .path()
