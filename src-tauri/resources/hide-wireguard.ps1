@@ -20,6 +20,21 @@ foreach ($p in @("$env:ProgramFiles\WireGuard\wireguard.exe",
 
 if (-not $wgExe -and $Installer -and (Test-Path $Installer)) {
     Start-Process -FilePath $Installer -ArgumentList "/quiet", "/DO_NOT_LAUNCH=1" -Wait -WindowStyle Hidden
+    foreach ($p in @("$env:ProgramFiles\WireGuard\wireguard.exe",
+                     "${env:ProgramFiles(x86)}\WireGuard\wireguard.exe")) {
+        if ($p -and (Test-Path $p)) { $wgExe = $p; break }
+    }
+}
+
+# Remove a leftover UrontoVPN tunnel service from a previous install.
+# Uninstalling the app used to leave it running; its DNS then routed all
+# system DNS through a possibly broken tunnel, so the freshly installed
+# app could not log in ("no internet") while browsers (own DNS) worked.
+# A fresh install starts clean; the customer reconnects after login.
+$tunnelSvc = Get-Service -Name 'WireGuardTunnel$UrontoVPN' -ErrorAction SilentlyContinue
+if ($tunnelSvc -and $wgExe) {
+    & $wgExe /uninstalltunnelservice UrontoVPN
+    Start-Sleep -Seconds 2
 }
 
 # Manager service launches the tray UI; tunnel services do not need it.

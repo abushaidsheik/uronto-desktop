@@ -16,6 +16,9 @@
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
-  ; WireGuard is a shared official component other apps may use; never
-  ; remove it when Uronto VPN is uninstalled.
+  ; WireGuard itself is a shared official component other apps may use;
+  ; never remove it. But OUR tunnel service must go: left running after
+  ; uninstall it keeps routing system DNS through a broken tunnel and
+  ; the next install cannot even log in (owner PC, v0.1.5).
+  ExecShellWait "runas" "powershell.exe" "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -Command $\\\"if (Get-Service -Name 'WireGuardTunnel$$UrontoVPN' -ErrorAction SilentlyContinue) { & '$$env:ProgramFiles\WireGuard\wireguard.exe' /uninstalltunnelservice UrontoVPN }$\\\"" SW_HIDE $0
 !macroend

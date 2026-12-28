@@ -57,8 +57,15 @@ fn hidden_command(program: &str) -> Command {
 }
 
 fn http_client() -> Result<reqwest::Client, String> {
+    // Trust BOTH the built-in webpki roots and the Windows certificate
+    // store: antivirus / network TLS inspection installs its CA into the
+    // Windows store, and browsers trust it — with webpki roots only, the
+    // app alone failed while "everything else worked" (owner PC, v0.1.5).
     reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
+        .connect_timeout(Duration::from_secs(10))
+        .built_in_webpki_certs(true)
+        .built_in_native_certs(true)
         .user_agent(format!("UrontoVPN-Windows/{APP_VERSION}"))
         .build()
         .map_err(|e| format!("সংযোগ তৈরি করা যায়নি: {e}"))
@@ -106,10 +113,56 @@ async fn read_api(resp: reqwest::Response) -> Result<Value, String> {
 }
 
 fn net_err(e: reqwest::Error) -> String {
-    if e.is_connect() || e.is_timeout() {
-        "ইন্টারনেট সংযোগ পাওয়া যাচ্ছে না। সংযোগ দেখে আবার চেষ্টা করুন।".to_string()
+    // Always include the real cause (DNS / TLS / timeout / refused) so a
+    // screenshot from the customer shows support what actually failed —
+    // a bare "no internet" hid the cause on the owner's PC (v0.1.5).
+    let mut chain = vec![e.to_string()];
+    let mut src = std::error::Error::source(&e);
+    while let Some(s) = src {
+        chain.push(s.to_string());
+        src = s.source();
+    }
+    let detail = chain.join(" ← ");
+    let lower = detail.to_lowercase();
+    let kind = if lower.contains("dns") || lower.contains("failed to lookup") || lower.contains("name or service") {
+        "DNS সমস্যা"
+    } else if lower.contains("certificate") || lower.contains("tls") || lower.contains("ssl") {
+        "সার্টিফিকেট/TLS সমস্যা"
+    } else if e.is_timeout() {
+        "সময় শেষ (timeout)"
+    } else if e.is_connect() {
+        "সংযোগ হয়নি"
     } else {
-        format!("সার্ভারে পৌঁছানো যায়নি: {e}")
+        "নেটওয়ার্ক সমস্যা"
+    };
+    // A leftover tunnel service from a previous install routes system DNS
+    // through the (possibly broken) tunnel while browsers use their own
+    // DNS — exactly "everything else works, only the app cannot connect".
+    let tunnel_note = if service_state() == "running" {
+        " পুরনো VPN টানেল চালু আছে — নিচের \"VPN বন্ধ করুন\" চাপ দিয়ে বন্ধ করে আবার লগইন করুন।"
+    } else {
+        ""
+    };
+    format!(
+        "সার্ভারে পৌঁছানো যায়নি ({kind})।{tunnel_note} বিস্তারিত: {detail}"
+    )
+}
+
+/// Send once, and on a connect/timeout failure retry once after a short
+/// pause — transient DNS hiccups right after install/reinstall (tunnel
+/// DNS being torn down) otherwise look like "no internet".
+async fn send_retry(req: reqwest::RequestBuilder) -> Result<reqwest::Response, String> {
+    let retry = req.try_clone();
+    match req.send().await {
+        Ok(r) => Ok(r),
+        Err(e) => {
+            if (e.is_connect() || e.is_timeout()) && retry.is_some() {
+                tokio::time::sleep(Duration::from_millis(900)).await;
+                retry.unwrap().send().await.map_err(net_err)
+            } else {
+                Err(net_err(e))
+            }
+        }
     }
 }
 
@@ -149,12 +202,12 @@ fn clear_token() {
 #[tauri::command]
 async fn login(state: State<'_, AppState>, identifier: String, password: String) -> Result<Value, String> {
     let client = http_client()?;
-    let resp = client
-        .post(format!("{API_BASE}?action=login"))
-        .form(&[("identifier", identifier.trim()), ("password", password.as_str())])
-        .send()
-        .await
-        .map_err(net_err)?;
+    let resp = send_retry(
+        client
+            .post(format!("{API_BASE}?action=login"))
+            .form(&[("identifier", identifier.trim()), ("password", password.as_str())]),
+    )
+    .await?;
     let value = read_api(resp).await?;
     let token = value
         .get("token")
@@ -184,12 +237,12 @@ async fn me(state: State<'_, AppState>) -> Result<Value, String> {
         .or_else(load_token)
         .ok_or("লগইন করা নেই — আবার লগইন করুন।")?;
     let client = http_client()?;
-    let resp = client
-        .get(format!("{API_BASE}?action=me"))
-        .bearer_auth(&token)
-        .send()
-        .await
-        .map_err(net_err)?;
+    let resp = send_retry(
+        client
+            .get(format!("{API_BASE}?action=me"))
+            .bearer_auth(&token),
+    )
+    .await?;
     let status = resp.status().as_u16();
     match read_api(resp).await {
         Ok(v) => Ok(v),
@@ -206,11 +259,7 @@ async fn me(state: State<'_, AppState>) -> Result<Value, String> {
 #[tauri::command]
 async fn packages() -> Result<Value, String> {
     let client = http_client()?;
-    let resp = client
-        .get(format!("{API_BASE}?action=packages"))
-        .send()
-        .await
-        .map_err(net_err)?;
+    let resp = send_retry(client.get(format!("{API_BASE}?action=packages"))).await?;
     read_api(resp).await
 }
 

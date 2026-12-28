@@ -232,6 +232,10 @@ async function pollStatus() {
     state.connected = !!s.connected;
     state.wireguardInstalled = !!s.wireguard_installed;
     renderVpn();
+    // A leftover tunnel from a previous install can block login itself
+    // (system DNS routed through a broken tunnel) — offer to stop it
+    // right on the login screen.
+    $("loginVpnOffBtn").classList.toggle("hidden", !state.connected);
   } catch (_) {
     /* status poll must never break the UI */
   }
@@ -373,6 +377,7 @@ $("loginBtn").addEventListener("click", async () => {
   } catch (e) {
     err.textContent = String(e);
     err.classList.remove("hidden");
+    pollStatus();
   } finally {
     $("loginBtn").disabled = false;
     $("loginBtn").textContent = "লগইন করুন";
@@ -380,6 +385,18 @@ $("loginBtn").addEventListener("click", async () => {
 });
 $("loginPw").addEventListener("keydown", (e) => {
   if (e.key === "Enter") $("loginBtn").click();
+});
+$("loginVpnOffBtn").addEventListener("click", async () => {
+  $("loginVpnOffBtn").disabled = true;
+  try {
+    await invoke("vpn_disconnect");
+    toast("পুরনো VPN টানেল বন্ধ হয়েছে — এখন লগইন করুন।");
+  } catch (e) {
+    toast(String(e));
+  } finally {
+    $("loginVpnOffBtn").disabled = false;
+    pollStatus();
+  }
 });
 $("loginSupport").addEventListener("click", () => openUrl(WHATSAPP_URL));
 $("accSupport").addEventListener("click", () => openUrl(WHATSAPP_URL));
