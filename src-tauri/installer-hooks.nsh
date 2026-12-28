@@ -20,5 +20,5 @@
   ; never remove it. But OUR tunnel service must go: left running after
   ; uninstall it keeps routing system DNS through a broken tunnel and
   ; the next install cannot even log in (owner PC, v0.1.5).
-  ExecShellWait "runas" "powershell.exe" "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File $\\\"$INSTDIR\\resources\\remove-tunnel.ps1$\\\"" SW_HIDE $0
+  ExecShellWait "runas" "powershell.exe" "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File $\"$INSTDIR\resources\remove-tunnel.ps1$\"" SW_HIDE $0
 !macroend
