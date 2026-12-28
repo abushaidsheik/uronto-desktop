@@ -64,8 +64,6 @@ fn http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(20))
         .connect_timeout(Duration::from_secs(10))
-        .built_in_webpki_certs(true)
-        .built_in_native_certs(true)
         .user_agent(format!("UrontoVPN-Windows/{APP_VERSION}"))
         .build()
         .map_err(|e| format!("সংযোগ তৈরি করা যায়নি: {e}"))
