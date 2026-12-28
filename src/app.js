@@ -113,6 +113,9 @@ function renderMe(me) {
   const pkg = o.package_name_en || pkgMap[pkgBn] || pkgBn || "No package · কোনো প্যাকেজ নেই";
   const days = o.days_left != null && o.days_left !== "" ? Number(o.days_left) : null;
   $("planName").textContent = pkg;
+  const badge = $("planBadge");
+  badge.textContent = state.order && isActiveOrder(o) ? "ACTIVE" : "INACTIVE";
+  badge.classList.toggle("hidden", !state.order);
   $("planDays").textContent =
     days != null && !isNaN(days) ? Math.max(days, 0) + " days left · মেয়াদ বাকি " + bnNum(Math.max(days, 0)) + " দিন" : "Expiry — · মেয়াদ —";
   $("planBar").style.width =
@@ -203,15 +206,23 @@ function renderVpn() {
   ring.classList.toggle("busy", state.busy);
   $("powerBtn").disabled = state.busy;
   $("powerText").textContent = state.busy
-    ? "Please wait… · অপেক্ষা করুন"
+    ? "Connecting…"
     : state.connected
-      ? "Connected · চালু আছে"
-      : "Connect · চালু করুন";
+      ? "Connected"
+      : "Connect";
+  $("powerTextBn").textContent = state.busy
+    ? "সংযোগ হচ্ছে…"
+    : state.connected
+      ? "বন্ধ করতে চাপুন"
+      : "চালু করুন";
   $("statLine").innerHTML = state.busy
-    ? "Working on the connection… · সংযোগের কাজ চলছে…"
+    ? 'Connecting · <span class="bn">সংযোগ হচ্ছে</span>'
     : state.connected
-      ? "<b>Connected</b> · Bangladesh VPN (Dhaka-1) — সংযুক্ত"
-      : "Disconnected · সংযোগ বন্ধ আছে";
+      ? 'Connected · <span class="bn">সংযোগ চালু আছে</span>'
+      : 'Disconnected · <span class="bn">সংযোগ বন্ধ আছে</span>';
+  $("ipLine").innerHTML = state.connected
+    ? 'You are on a Bangladesh IP · Dhaka, Bangladesh · <span class="bn">ঢাকা, বাংলাদেশ</span>'
+    : 'Tap Connect to get a Bangladesh IP · <span class="bn">বাংলাদেশের IP পেতে Connect চাপুন</span>';
   $("wgBanner").classList.toggle("hidden", state.wireguardInstalled);
   $("serverDot").classList.toggle("off", !state.connected);
   $("serverState").textContent = state.connected ? "Connected · Dhaka-1 — সংযুক্ত" : "Server online · সার্ভার চালু আছে";
@@ -227,7 +238,7 @@ function updateConnectHint() {
       "No VPN profile in this package (it may be Smart DNS only) — please contact support. · এই প্যাকেজে VPN প্রোফাইল নেই — সাপোর্টে জানান।";
   } else {
     hint.innerHTML =
-      "Windows may ask permission (UAC) to connect/disconnect — tap <b>Yes</b>. · অনুমতি চাইলে Yes দিন।";
+      'Windows may ask permission (UAC) — tap <b>Yes</b> · <span class="bn">অনুমতি চাইলে Yes দিন</span>';
   }
 }
 async function pollStatus() {
