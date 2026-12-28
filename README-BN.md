@@ -25,8 +25,14 @@ Frontend vanilla HTML/CSS/JS (কোনো bundler নেই) — Android design
   হবে। অ্যাপ নিজে per-user বসে (installer-এ admin লাগে না)।
   ভবিষ্যতে installer-এর সাথে একবার বসানো signed helper service থাকলে
   প্রতিবারের UAC লাগবে না — সেটা পরের ধাপ, v0.1-এ দাবি করা হয়নি।
-- WireGuard বসানো না থাকলে অ্যাপ সেটা ধরে ব্যানার + অফিসিয়াল ডাউনলোড
-  লিংক (wireguard.com/install) দেখায় — ভুয়া "চালু হয়েছে" বলে না।
+- **WireGuard ইনস্টলের সাথেই বসে (v0.1.4):** অফিসিয়াল
+  `wireguard-installer.exe` (MIT লাইসেন্স, কপিরাইট নোটিশসহ) build-এর
+  সময় download.wireguard.com থেকে নামিয়ে সিগনেচার যাচাই করে আমাদের
+  NSIS installer-এর ভিতরে bundle করা হয়; ইনস্টলের সময় silent বসে
+  যায় (আগে থেকে থাকলে বাদ, শুধু একবার UAC-তে Yes)। কোনো কারণে তখন
+  না বসলে অ্যাপ প্রথম চালুতে bundle করা কপি থেকে, তাও না হলে অফিসিয়াল
+  ডাউনলোড করে নিজে বসিয়ে নেয় — কাস্টমার আলাদা কিছু নামায় না, ভুয়া
+  "চালু হয়েছে"ও বলে না।
 - প্রোফাইল আসে API `action=me`-এর অর্ডারের `profile` থেকে; `.conf`
   সেভ হয় per-user app data ফোল্ডারে (`UrontoVPN.conf`)। নেটওয়ার্ক থেকে
   আসা প্রোফাইলে `PostUp/PostDown` জাতীয় কমান্ড-নির্দেশ থাকলে অ্যাপ

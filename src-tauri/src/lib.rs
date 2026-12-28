@@ -357,16 +357,54 @@ fn verify_wireguard_signature(path: &PathBuf) -> Result<(), String> {
     }
 }
 
-/// Make sure the official WireGuard engine is present. If missing, download
-/// it from download.wireguard.com, verify its signature, and install it
-/// silently (one UAC prompt). The customer never downloads anything by hand.
-/// Failure is reported honestly; nothing is claimed installed until
-/// wireguard.exe actually exists.
+/// Make sure the official WireGuard engine is present. Normally the NSIS
+/// installer already installed it from the bundled official bootstrapper
+/// during our own installation. As a backup (e.g. the customer cancelled
+/// the UAC prompt then), first try that same bundled copy, then download
+/// from download.wireguard.com; either way the signature is verified and
+/// installation is silent (one UAC prompt). The customer never downloads
+/// anything by hand. Failure is reported honestly; nothing is claimed
+/// installed until wireguard.exe actually exists.
 #[tauri::command]
 async fn ensure_wireguard(app: tauri::AppHandle) -> Result<VpnStatus, String> {
     if wireguard_exe().is_some() {
         return Ok(vpn_status());
     }
+    // Backup 1: bundled official bootstrapper shipped inside our installer.
+    if let Ok(resource_dir) = app.path().resource_dir() {
+        let bundled = resource_dir.join("resources").join("wireguard-installer.exe");
+        let looks_real = std::fs::read(&bundled)
+            .map(|b| b.len() >= 10_000 && b.starts_with(b"MZ"))
+            .unwrap_or(false);
+        if looks_real {
+            let bundled2 = bundled.clone();
+            let attempt = tauri::async_runtime::spawn_blocking(move || {
+                verify_wireguard_signature(&bundled2)?;
+                run_elevated(
+                    &bundled2,
+                    &["/quiet".to_string(), "/DO_NOT_LAUNCH=1".to_string()],
+                )
+            })
+            .await;
+            if let Ok(Ok(code)) = attempt {
+                if code == 1223 {
+                    return Err(
+                        "Windows অনুমতি (UAC) বাতিল করা হয়েছে, তাই VPN ইঞ্জিন বসেনি। আবার চেষ্টা করে Yes দিন।"
+                            .to_string(),
+                    );
+                }
+                for _ in 0..60 {
+                    if wireguard_exe().is_some() {
+                        return Ok(vpn_status());
+                    }
+                    tokio::time::sleep(Duration::from_millis(1000)).await;
+                }
+            }
+            // Bundled attempt did not produce the engine; fall through to
+            // the download path below instead of giving up.
+        }
+    }
+    // Backup 2: download the official bootstrapper.
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(180))
         .user_agent(format!("UrontoVPN-Windows/{APP_VERSION}"))
