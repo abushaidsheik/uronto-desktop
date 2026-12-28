@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="bn" data-theme="dark">
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -17,23 +17,23 @@
       </div>
       <div>
         <h1>Uronto VPN</h1>
-        <p>প্রবাসীদের জন্য বাংলাদেশ VPN + Smart DNS</p>
+        <p>Bangladesh VPN + Smart DNS for expatriates · প্রবাসীদের জন্য</p>
       </div>
     </div>
     <label class="field">
-      <span>মোবাইল নম্বর / ইমেইল</span>
+      <span>Mobile number / Email · মোবাইল নম্বর / ইমেইল</span>
       <input id="loginId" type="text" autocomplete="username" placeholder="01XXXXXXXXX">
     </label>
     <label class="field">
-      <span>পাসওয়ার্ড</span>
+      <span>Password · পাসওয়ার্ড</span>
       <input id="loginPw" type="password" autocomplete="current-password" placeholder="••••••••">
     </label>
     <p id="loginError" class="error hidden"></p>
-    <button id="loginBtn" class="btn-primary">লগইন করুন</button>
-    <button id="loginVpnOffBtn" class="btn-ghost hidden">পুরনো VPN টানেল চালু আছে — বন্ধ করুন</button>
+    <button id="loginBtn" class="btn-primary">Login · লগইন করুন</button>
+    <button id="loginVpnOffBtn" class="btn-ghost hidden">Turn off old VPN tunnel · পুরনো টানেল বন্ধ করুন</button>
     <div class="login-links">
-      <button class="link" data-open="https://abs-computer.com/uronto-vpn.php">অ্যাকাউন্ট / প্যাকেজ কিনুন</button>
-      <button class="link" id="loginSupport">WhatsApp সাপোর্ট</button>
+      <button class="link" data-open="https://abs-computer.com/uronto-vpn.php">Create account / Buy package · অ্যাকাউন্ট / প্যাকেজ কিনুন</button>
+      <button class="link" id="loginSupport">WhatsApp Support · সাপোর্ট</button>
     </div>
     <p class="powered">Powered by <b>ABS Computer</b> · v<span class="ver">0.1.0</span></p>
   </div>
@@ -57,27 +57,27 @@
     <nav class="menu">
       <button class="menu-item on" data-view="home">
         <svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round"><path d="M12 3v8"/><path d="M6.3 6.5a8 8 0 1 0 11.4 0"/></svg>
-        হোম
+        Home · হোম
       </button>
       <button class="menu-item" data-view="packages">
         <svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 8 12 3 3 8v8l9 5 9-5Z"/><path d="M3 8l9 5 9-5"/><path d="M12 13v8"/></svg>
-        প্যাকেজ
+        Packages · প্যাকেজ
       </button>
       <button class="menu-item" data-view="account">
         <svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.6-6 8-6s8 2 8 6"/></svg>
-        অ্যাকাউন্ট
+        Account · অ্যাকাউন্ট
       </button>
       <button class="menu-item" data-view="settings">
         <svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 0 0-.1-1.2l2-1.6-2-3.4-2.4 1a7 7 0 0 0-2-1.2L14 3h-4l-.5 2.6a7 7 0 0 0-2 1.2l-2.4-1-2 3.4 2 1.6A7 7 0 0 0 5 12c0 .4 0 .8.1 1.2l-2 1.6 2 3.4 2.4-1a7 7 0 0 0 2 1.2L10 21h4l.5-2.6a7 7 0 0 0 2-1.2l2.4 1 2-3.4-2-1.6c.1-.4.1-.8.1-1.2Z"/></svg>
-        সেটিংস
+        Settings · সেটিংস
       </button>
     </nav>
 
     <div class="planbox">
-      <span id="planName">প্যাকেজ</span>
+      <span id="planName">Package · প্যাকেজ</span>
       <div class="bar"><i id="planBar"></i></div>
       <b id="planDays">—</b>
-      <button class="btn-renew" data-open="https://abs-computer.com/uronto-vpn.php">রিনিউ করুন</button>
+      <button class="btn-renew" data-open="https://abs-computer.com/uronto-vpn.php">Renew · রিনিউ করুন</button>
     </div>
     <p class="powered side-powered">Powered by <b>ABS Computer</b></p>
   </aside>
@@ -85,19 +85,19 @@
   <main class="main">
     <div id="updateBanner" class="banner hidden">
       <span id="updateText"></span>
-      <button id="updateBtn" class="btn-small">ডাউনলোড করুন</button>
-      <button id="updateClose" class="banner-x" aria-label="বন্ধ করুন">✕</button>
+      <button id="updateBtn" class="btn-small">Download · ডাউনলোড</button>
+      <button id="updateClose" class="banner-x" aria-label="Close · বন্ধ করুন">✕</button>
     </div>
     <div id="wgBanner" class="banner warn hidden">
-      <span id="wgText">VPN ইঞ্জিন (অফিসিয়াল WireGuard) বসানো হচ্ছে — Windows অনুমতি (UAC) চাইলে <b>Yes</b> দিন।</span>
-      <button class="btn-small hidden" id="wgRetryBtn">আবার চেষ্টা করুন</button>
+      <span id="wgText">Installing VPN engine (official WireGuard) — tap <b>Yes</b> on the Windows permission (UAC) prompt. · VPN ইঞ্জিন বসানো হচ্ছে</span>
+      <button class="btn-small hidden" id="wgRetryBtn">Retry · আবার চেষ্টা করুন</button>
     </div>
 
     <!-- HOME -->
     <section id="view-home" class="view">
-      <div class="loc">সার্ভার
-        <b>ঢাকা, বাংলাদেশ · Dhaka-1</b>
-        <span class="flag"><span class="dot" id="serverDot"></span><span id="serverState">সার্ভার চালু আছে</span></span>
+      <div class="loc">Server · সার্ভার
+        <b>Dhaka, Bangladesh · Dhaka-1</b>
+        <span class="flag"><span class="dot" id="serverDot"></span><span id="serverState">Server online · সার্ভার চালু আছে</span></span>
       </div>
 
       <div class="ring" id="ring">
@@ -110,38 +110,38 @@
         </svg>
         <button class="power" id="powerBtn">
           <svg viewBox="0 0 24 24" fill="none" stroke-width="2" stroke-linecap="round"><path d="M12 3v8"/><path d="M6.3 6.5a8 8 0 1 0 11.4 0"/></svg>
-          <span id="powerText">চালু করুন</span>
+          <span id="powerText">Connect · চালু করুন</span>
         </button>
       </div>
-      <p class="statline" id="statLine">সংযোগ বন্ধ আছে</p>
-      <p class="hint" id="connectHint">চালু/বন্ধের সময় Windows অনুমতি (UAC) চাইতে পারে — <b>Yes</b> দিন।</p>
+      <p class="statline" id="statLine">Disconnected · সংযোগ বন্ধ আছে</p>
+      <p class="hint" id="connectHint">Windows may ask permission (UAC) to connect/disconnect — tap <b>Yes</b>. · অনুমতি চাইলে Yes দিন।</p>
 
       <div class="cols">
         <div class="card">
-          <h3>সার্ভার বেছে নিন</h3>
+          <h3>Choose server · সার্ভার বেছে নিন</h3>
           <div class="srv on">
             <div class="fl"><i></i></div>
-            <div><b>ঢাকা — Dhaka-1</b><small>বাংলাদেশ · সব সার্ভিস</small></div>
-            <span class="ping">চালু</span>
+            <div><b>Dhaka — Dhaka-1</b><small>Bangladesh · all services — বাংলাদেশ · সব সার্ভিস</small></div>
+            <span class="ping">Active · চালু</span>
           </div>
           <div class="srv disabled">
             <div class="fl grey"><i></i></div>
-            <div><b>আরো দেশ</b><small>শীঘ্রই আসছে</small></div>
-            <span class="ping muted">শীঘ্রই</span>
+            <div><b>More countries · আরো দেশ</b><small>Coming soon · শীঘ্রই আসছে</small></div>
+            <span class="ping muted">Soon · শীঘ্রই</span>
           </div>
         </div>
         <div class="card">
-          <h3>আমার প্যাকেজ</h3>
-          <div class="kv"><span>প্যাকেজ</span><b id="pkgName">—</b></div>
-          <div class="kv"><span>অবস্থা</span><b id="pkgStatus">—</b></div>
-          <div class="kv"><span>মেয়াদ শেষ</span><b id="pkgExpiry">—</b></div>
+          <h3>My Package · আমার প্যাকেজ</h3>
+          <div class="kv"><span>Package · প্যাকেজ</span><b id="pkgName">—</b></div>
+          <div class="kv"><span>Status · অবস্থা</span><b id="pkgStatus">—</b></div>
+          <div class="kv"><span>Expiry · মেয়াদ শেষ</span><b id="pkgExpiry">—</b></div>
           <div class="kv"><span>Smart DNS hostname</span>
             <span class="host"><code id="hostname">—</code>
-            <button class="btn-mini" id="copyHost">কপি</button></span>
+            <button class="btn-mini" id="copyHost">Copy · কপি</button></span>
           </div>
           <div class="row-btns">
-            <button class="btn-ghost" id="refreshBtn">রিফ্রেশ</button>
-            <button class="btn-ghost" data-open="https://abs-computer.com/uronto-vpn.php">রিনিউ / কিনুন</button>
+            <button class="btn-ghost" id="refreshBtn">Refresh · রিফ্রেশ</button>
+            <button class="btn-ghost" data-open="https://abs-computer.com/uronto-vpn.php">Renew / Buy · রিনিউ</button>
           </div>
         </div>
       </div>
@@ -149,52 +149,52 @@
 
     <!-- PACKAGES -->
     <section id="view-packages" class="view hidden">
-      <h2 class="view-title">প্যাকেজ</h2>
-      <p class="view-sub">কেনা ও রিনিউ ওয়েবসাইট থেকে হয় — বাটনে ক্লিক করলে ব্রাউজারে খুলবে।</p>
-      <div id="packageGrid" class="pkg-grid"><p class="muted-text">লোড হচ্ছে…</p></div>
+      <h2 class="view-title">Packages · প্যাকেজ</h2>
+      <p class="view-sub">Buy and renew on the website — the button opens your browser. · কেনা ও রিনিউ ওয়েবসাইট থেকে হয়।</p>
+      <div id="packageGrid" class="pkg-grid"><p class="muted-text">Loading… · লোড হচ্ছে…</p></div>
     </section>
 
     <!-- ACCOUNT -->
     <section id="view-account" class="view hidden">
-      <h2 class="view-title">অ্যাকাউন্ট</h2>
+      <h2 class="view-title">Account · অ্যাকাউন্ট</h2>
       <div class="card">
-        <div class="kv"><span>নাম</span><b id="accName">—</b></div>
-        <div class="kv"><span>মোবাইল</span><b id="accPhone">—</b></div>
-        <div class="kv"><span>ইমেইল</span><b id="accEmail">—</b></div>
-        <div class="kv"><span>প্যাকেজ</span><b id="accPkg">—</b></div>
-        <div class="kv"><span>মেয়াদ বাকি</span><b id="accDays">—</b></div>
+        <div class="kv"><span>Name · নাম</span><b id="accName">—</b></div>
+        <div class="kv"><span>Mobile · মোবাইল</span><b id="accPhone">—</b></div>
+        <div class="kv"><span>Email · ইমেইল</span><b id="accEmail">—</b></div>
+        <div class="kv"><span>Package · প্যাকেজ</span><b id="accPkg">—</b></div>
+        <div class="kv"><span>Days left · মেয়াদ বাকি</span><b id="accDays">—</b></div>
       </div>
       <div class="row-btns">
-        <button class="btn-ghost" data-open="https://abs-computer.com/uronto-vpn.php">ওয়েবসাইটে অ্যাকাউন্ট</button>
-        <button class="btn-ghost" id="accSupport">WhatsApp সাপোর্ট</button>
-        <button class="btn-danger" id="logoutBtn">লগআউট</button>
+        <button class="btn-ghost" data-open="https://abs-computer.com/uronto-vpn.php">Account on website · ওয়েবসাইটে অ্যাকাউন্ট</button>
+        <button class="btn-ghost" id="accSupport">WhatsApp Support · সাপোর্ট</button>
+        <button class="btn-danger" id="logoutBtn">Logout · লগআউট</button>
       </div>
       <p class="powered">Uronto VPN v<span class="ver">0.1.0</span> · Powered by <b>ABS Computer</b></p>
     </section>
 
     <!-- SETTINGS -->
     <section id="view-settings" class="view hidden">
-      <h2 class="view-title">সেটিংস</h2>
+      <h2 class="view-title">Settings · সেটিংস</h2>
       <div class="card">
         <div class="set">
-          <div>থিম<small>ডার্ক / হালকা / সিস্টেম অনুযায়ী</small></div>
+          <div>Theme · থিম<small>Dark / Light / System — ডার্ক / হালকা / সিস্টেম অনুযায়ী</small></div>
           <div class="segmented" id="themeSeg">
-            <button data-theme-choice="system">সিস্টেম</button>
-            <button data-theme-choice="dark">ডার্ক</button>
-            <button data-theme-choice="light">হালকা</button>
+            <button data-theme-choice="system">System · সিস্টেম</button>
+            <button data-theme-choice="dark">Dark · ডার্ক</button>
+            <button data-theme-choice="light">Light · হালকা</button>
           </div>
         </div>
         <div class="set">
-          <div>ট্রে-তে ছোট হয়ে থাকা<small>জানালা বন্ধ করলেও অ্যাপ ট্রে-তে থাকবে; VPN সংযোগ আলাদাভাবে চলতে থাকে</small></div>
+          <div>Minimize to tray · ট্রে-তে থাকা<small>Closing the window keeps the app in the tray; the VPN stays connected. · জানালা বন্ধ করলেও অ্যাপ ট্রে-তে থাকবে</small></div>
           <button class="sw" id="traySwitch" role="switch" aria-checked="true"><i></i></button>
         </div>
         <div class="set">
-          <div>Windows শুরুর সাথে অ্যাপ খুলবে<small>কম্পিউটার চালু হলে Uronto VPN নিজে খুলবে (সংযোগ নিজে চালু হবে না)</small></div>
+          <div>Start with Windows · Windows শুরুর সাথে খুলবে<small>Uronto VPN opens when the computer starts (it does not connect by itself). · কম্পিউটার চালু হলে নিজে খুলবে</small></div>
           <button class="sw" id="autostartSwitch" role="switch" aria-checked="false"><i></i></button>
         </div>
         <div class="set">
-          <div>আপডেট<small id="updateState">GitHub Release থেকে নতুন সংস্করণ দেখা হয়</small></div>
-          <button class="btn-ghost" id="checkUpdateBtn">আপডেট দেখুন</button>
+          <div>Updates · আপডেট<small id="updateState">New versions are checked from GitHub Releases. · নতুন সংস্করণ দেখা হয়</small></div>
+          <button class="btn-ghost" id="checkUpdateBtn">Check updates · আপডেট দেখুন</button>
         </div>
       </div>
       <p class="powered">Uronto VPN v<span class="ver">0.1.0</span> · Powered by <b>ABS Computer</b></p>

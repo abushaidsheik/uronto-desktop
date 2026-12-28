@@ -63,7 +63,7 @@ function fmtDate(s) {
   if (!s) return "—";
   const d = new Date(String(s).replace(" ", "T"));
   if (isNaN(d)) return String(s);
-  return d.toLocaleDateString("bn-BD", { day: "numeric", month: "long", year: "numeric" });
+  return d.toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric" });
 }
 async function openUrl(url) {
   try {
@@ -100,7 +100,7 @@ function renderMe(me) {
   state.order = me.current || orders.find(isActiveOrder) || orders[0] || null;
   const o = state.order || {};
 
-  const name = user.name || user.full_name || "ব্যবহারকারী";
+  const name = user.name || user.full_name || "User · ব্যবহারকারী";
   $("userName").textContent = name;
   $("avatar").textContent = (name.trim()[0] || "U").toUpperCase();
   $("userId").textContent = user.phone || user.mobile || user.email || user.identifier || "";
@@ -108,24 +108,26 @@ function renderMe(me) {
   $("accPhone").textContent = user.phone || user.mobile || "—";
   $("accEmail").textContent = user.email || "—";
 
-  const pkg = o.package_name_bn || o.package_name || o.package || "কোনো প্যাকেজ নেই";
+  const pkgBn = o.package_name_bn || o.package_name || o.package || "";
+  const pkgMap = { "বেসিক": "Basic", "প্রিমিয়াম": "Premium", "কম্বো": "Combo" };
+  const pkg = o.package_name_en || pkgMap[pkgBn] || pkgBn || "No package · কোনো প্যাকেজ নেই";
   const days = o.days_left != null && o.days_left !== "" ? Number(o.days_left) : null;
   $("planName").textContent = pkg;
   $("planDays").textContent =
-    days != null && !isNaN(days) ? "মেয়াদ বাকি " + bnNum(Math.max(days, 0)) + " দিন" : "মেয়াদ —";
+    days != null && !isNaN(days) ? Math.max(days, 0) + " days left · মেয়াদ বাকি " + bnNum(Math.max(days, 0)) + " দিন" : "Expiry — · মেয়াদ —";
   $("planBar").style.width =
     days != null && !isNaN(days) ? Math.min(100, Math.max(0, (days / 30) * 100)) + "%" : "0";
   $("pkgName").textContent = pkg;
   $("pkgStatus").textContent = state.order
     ? isActiveOrder(o)
-      ? "চালু আছে"
-      : o.status || "বন্ধ"
+      ? "Active · চালু আছে"
+      : o.status || "Inactive · বন্ধ"
     : "—";
   $("pkgExpiry").textContent = fmtDate(o.expires_at || o.expiry);
   $("hostname").textContent = o.hostname || "—";
   $("accPkg").textContent = pkg;
   $("accDays").textContent =
-    days != null && !isNaN(days) ? bnNum(Math.max(days, 0)) + " দিন" : "—";
+    days != null && !isNaN(days) ? Math.max(days, 0) + " days · " + bnNum(Math.max(days, 0)) + " দিন" : "—";
   updateConnectHint();
 }
 
@@ -148,13 +150,15 @@ async function loadPackages() {
     const res = await invoke("packages");
     const list = Array.isArray(res.packages) ? res.packages : [];
     if (!list.length) {
-      grid.innerHTML = '<p class="muted-text">এখন কোনো প্যাকেজ পাওয়া যায়নি। ওয়েবসাইটে দেখুন।</p>';
+      grid.innerHTML = '<p class="muted-text">No packages found right now — please check the website. · এখন কোনো প্যাকেজ পাওয়া যায়নি।</p>';
       return;
     }
     grid.innerHTML = "";
     list.forEach((p) => {
-      const feats = Array.isArray(p.features_bn) && p.features_bn.length
-        ? p.features_bn
+      const feats = Array.isArray(p.features_en) && p.features_en.length
+        ? p.features_en
+        : Array.isArray(p.features_bn) && p.features_bn.length
+          ? p.features_bn
         : Array.isArray(p.features)
           ? p.features
           : String(p.features || "").split(/[\n,]/).map((s) => s.trim()).filter(Boolean);
@@ -169,13 +173,13 @@ async function loadPackages() {
         (regular && price && String(regular) !== String(price)
           ? "<span class='old'></span>"
           : "") +
-        "<ul></ul><button class='btn-primary'>কিনুন / রিনিউ</button>";
+        "<ul></ul><button class='btn-primary'>Buy / Renew · কিনুন / রিনিউ</button>";
       const badge = p.badge_bn || p.badge; if (badge) card.querySelector(".badge").textContent = badge;
-      card.querySelector("h3").textContent = p.name_bn || p.name_en || p.name || "প্যাকেজ";
-      card.querySelector(".days").textContent = p.duration_bn || (p.days ? bnNum(p.days) + " দিন" : "");
-      card.querySelector(".price").textContent = price ? "৳" + bnNum(price) : "";
+      card.querySelector("h3").textContent = p.name_en || p.name_bn || p.name || "Package · প্যাকেজ";
+      card.querySelector(".days").textContent = p.duration_en || p.duration_bn || (p.days ? p.days + " days · " + bnNum(p.days) + " দিন" : "");
+      card.querySelector(".price").textContent = price ? "৳" + price : "";
       const old = card.querySelector(".old");
-      if (old) old.textContent = "৳" + bnNum(regular);
+      if (old) old.textContent = "৳" + regular;
       const ul = card.querySelector("ul");
       feats.forEach((f) => {
         const li = document.createElement("li");
@@ -199,31 +203,31 @@ function renderVpn() {
   ring.classList.toggle("busy", state.busy);
   $("powerBtn").disabled = state.busy;
   $("powerText").textContent = state.busy
-    ? "অপেক্ষা করুন…"
+    ? "Please wait… · অপেক্ষা করুন"
     : state.connected
-      ? "চালু আছে"
-      : "চালু করুন";
+      ? "Connected · চালু আছে"
+      : "Connect · চালু করুন";
   $("statLine").innerHTML = state.busy
-    ? "সংযোগের কাজ চলছে…"
+    ? "Working on the connection… · সংযোগের কাজ চলছে…"
     : state.connected
-      ? "<b>সংযুক্ত</b> · বাংলাদেশ VPN দিয়ে চলছে (Dhaka-1)"
-      : "সংযোগ বন্ধ আছে";
+      ? "<b>Connected</b> · Bangladesh VPN (Dhaka-1) — সংযুক্ত"
+      : "Disconnected · সংযোগ বন্ধ আছে";
   $("wgBanner").classList.toggle("hidden", state.wireguardInstalled);
   $("serverDot").classList.toggle("off", !state.connected);
-  $("serverState").textContent = state.connected ? "সংযুক্ত · Dhaka-1" : "সার্ভার চালু আছে";
+  $("serverState").textContent = state.connected ? "Connected · Dhaka-1 — সংযুক্ত" : "Server online · সার্ভার চালু আছে";
 }
 function updateConnectHint() {
   const hint = $("connectHint");
   if (!state.order) {
-    hint.textContent = "কোনো প্যাকেজ নেই — আগে ওয়েবসাইট থেকে প্যাকেজ কিনুন।";
+    hint.textContent = "No package — please buy one on the website first. · কোনো প্যাকেজ নেই — আগে প্যাকেজ কিনুন।";
   } else if (!isActiveOrder(state.order)) {
-    hint.textContent = "প্যাকেজ চালু নেই / মেয়াদ শেষ — রিনিউ করে আবার চেষ্টা করুন।";
+    hint.textContent = "Package inactive / expired — renew and try again. · প্যাকেজ চালু নেই / মেয়াদ শেষ — রিনিউ করুন।";
   } else if (!hasProfile(state.order)) {
     hint.textContent =
-      "এই প্যাকেজে VPN প্রোফাইল নেই (Smart DNS প্যাকেজ হতে পারে) — সাপোর্টে জানান।";
+      "No VPN profile in this package (it may be Smart DNS only) — please contact support. · এই প্যাকেজে VPN প্রোফাইল নেই — সাপোর্টে জানান।";
   } else {
     hint.innerHTML =
-      "চালু/বন্ধের সময় Windows অনুমতি (UAC) চাইতে পারে — <b>Yes</b> দিন।";
+      "Windows may ask permission (UAC) to connect/disconnect — tap <b>Yes</b>. · অনুমতি চাইলে Yes দিন।";
   }
 }
 async function pollStatus() {
@@ -245,13 +249,13 @@ async function ensureWireguard() {
   if (state.wireguardInstalled || wgEnsuring) return state.wireguardInstalled;
   wgEnsuring = true;
   $("wgText").innerHTML =
-    "VPN ইঞ্জিন (অফিসিয়াল WireGuard) বসানো হচ্ছে — Windows অনুমতি (UAC) চাইলে <b>Yes</b> দিন।";
+    "Installing VPN engine (official WireGuard) — tap <b>Yes</b> on the Windows permission (UAC) prompt. · VPN ইঞ্জিন বসানো হচ্ছে";
   $("wgRetryBtn").classList.add("hidden");
   $("wgBanner").classList.remove("hidden");
   try {
     const s = await invoke("ensure_wireguard");
     state.wireguardInstalled = !!s.wireguard_installed;
-    if (state.wireguardInstalled) toast("VPN ইঞ্জিন বসানো হয়ে গেছে।");
+    if (state.wireguardInstalled) toast("VPN engine installed. · VPN ইঞ্জিন বসানো হয়ে গেছে।");
   } catch (e) {
     $("wgText").textContent = String(e);
     $("wgRetryBtn").classList.remove("hidden");
@@ -265,15 +269,15 @@ async function toggleVpn() {
   if (state.busy) return;
   if (!state.connected) {
     if (!state.wireguardInstalled && !(await ensureWireguard())) {
-      toast("VPN ইঞ্জিন বসেনি — উপরের ব্যানার থেকে আবার চেষ্টা করুন।");
+      toast("VPN engine is not installed — retry from the banner above. · VPN ইঞ্জিন বসেনি — আবার চেষ্টা করুন।");
       return;
     }
     if (!state.order || !isActiveOrder(state.order)) {
-      toast("চালু প্যাকেজ নেই — রিনিউ করে আবার চেষ্টা করুন।");
+      toast("No active package — renew and try again. · চালু প্যাকেজ নেই — রিনিউ করুন।");
       return;
     }
     if (!hasProfile(state.order)) {
-      toast("এই প্যাকেজে VPN প্রোফাইল পাওয়া যায়নি — সাপোর্টে জানান।");
+      toast("No VPN profile found in this package — please contact support. · প্রোফাইল পাওয়া যায়নি — সাপোর্টে জানান।");
       return;
     }
   }
@@ -285,7 +289,7 @@ async function toggleVpn() {
       : await invoke("vpn_connect", { profile: state.order.profile_conf || state.order.profile });
     state.connected = !!s.connected;
     state.wireguardInstalled = !!s.wireguard_installed;
-    toast(state.connected ? "VPN চালু হয়েছে — বাংলাদেশ সংযোগে আছেন।" : "VPN বন্ধ করা হয়েছে।");
+    toast(state.connected ? "VPN connected — you are on the Bangladesh connection. · VPN চালু হয়েছে।" : "VPN disconnected. · VPN বন্ধ করা হয়েছে।");
   } catch (e) {
     toast(String(e));
   } finally {
@@ -302,12 +306,12 @@ async function checkUpdate(manual) {
     if (r.available) {
       state.updateUrl = r.download_url || r.page_url || "";
       $("updateText").innerHTML =
-        "নতুন সংস্করণ <b>" + r.latest + "</b> এসেছে (আপনারটা v" + r.current + ")।";
+        "New version <b>" + r.latest + "</b> is available (yours is v" + r.current + "). · নতুন সংস্করণ এসেছে।";
       $("updateBanner").classList.remove("hidden");
-      $("updateState").textContent = "নতুন সংস্করণ " + r.latest + " পাওয়া গেছে।";
+      $("updateState").textContent = "New version " + r.latest + " available. · নতুন সংস্করণ পাওয়া গেছে।";
     } else if (manual) {
       $("updateState").textContent =
-        r.note || "আপনি সর্বশেষ সংস্করণই (v" + r.current + ") ব্যবহার করছেন।";
+        r.note || "You are on the latest version (v" + r.current + "). · আপনি সর্বশেষ সংস্করণই ব্যবহার করছেন।";
       toast($("updateState").textContent);
     }
   } catch (e) {
@@ -356,21 +360,21 @@ $("loginBtn").addEventListener("click", async () => {
   const err = $("loginError");
   err.classList.add("hidden");
   if (!id || !pw) {
-    err.textContent = "মোবাইল/ইমেইল ও পাসওয়ার্ড দুটোই দিন।";
+    err.textContent = "Please enter both mobile/email and password. · মোবাইল/ইমেইল ও পাসওয়ার্ড দুটোই দিন।";
     err.classList.remove("hidden");
     return;
   }
   $("loginBtn").disabled = true;
-  $("loginBtn").textContent = "লগইন হচ্ছে…";
+  $("loginBtn").textContent = "Logging in… · লগইন হচ্ছে…";
   try {
     await invoke("login", { identifier: id, password: pw });
     $("loginPw").value = "";
     // Login itself succeeded (token issued). Even with no package/order,
     // or if the profile refresh hiccups, enter the app and say why.
     showApp();
-    toast("লগইন হয়েছে। Uronto VPN-এ স্বাগতম।");
+    toast("Logged in. Welcome to Uronto VPN. · লগইন হয়েছে।");
     if (!(await refreshMe(false))) {
-      toast("লগইন হয়েছে, কিন্তু অ্যাকাউন্টের তথ্য এখন আসেনি — রিফ্রেশ চাপুন।");
+      toast("Logged in, but account info has not loaded yet — tap Refresh. · তথ্য আসেনি — রিফ্রেশ চাপুন।");
     }
     pollStatus();
     checkUpdate(false);
@@ -380,7 +384,7 @@ $("loginBtn").addEventListener("click", async () => {
     pollStatus();
   } finally {
     $("loginBtn").disabled = false;
-    $("loginBtn").textContent = "লগইন করুন";
+    $("loginBtn").textContent = "Login · লগইন করুন";
   }
 });
 $("loginPw").addEventListener("keydown", (e) => {
@@ -390,7 +394,7 @@ $("loginVpnOffBtn").addEventListener("click", async () => {
   $("loginVpnOffBtn").disabled = true;
   try {
     await invoke("vpn_disconnect");
-    toast("পুরনো VPN টানেল বন্ধ হয়েছে — এখন লগইন করুন।");
+    toast("Old VPN tunnel turned off — now log in. · পুরনো টানেল বন্ধ হয়েছে — এখন লগইন করুন।");
   } catch (e) {
     toast(String(e));
   } finally {
@@ -409,22 +413,22 @@ document.querySelectorAll(".menu-item").forEach((b) =>
 $("powerBtn").addEventListener("click", toggleVpn);
 $("wgRetryBtn").addEventListener("click", ensureWireguard);
 $("refreshBtn").addEventListener("click", async () => {
-  if (await refreshMe(false)) toast("তথ্য রিফ্রেশ হয়েছে।");
+  if (await refreshMe(false)) toast("Refreshed. · তথ্য রিফ্রেশ হয়েছে।");
   pollStatus();
 });
 $("copyHost").addEventListener("click", async () => {
   const host = $("hostname").textContent.trim();
-  if (!host || host === "—") return toast("কপি করার মতো hostname নেই।");
+  if (!host || host === "—") return toast("No hostname to copy. · কপি করার মতো hostname নেই।");
   try {
     await navigator.clipboard.writeText(host);
-    toast("hostname কপি হয়েছে: " + host);
+    toast("Hostname copied · কপি হয়েছে: " + host);
   } catch (_) {
     toast(host);
   }
 });
 $("logoutBtn").addEventListener("click", async () => {
   if (state.connected) {
-    toast("আগে VPN বন্ধ করুন, তারপর লগআউট করুন।");
+    toast("Disconnect the VPN first, then log out. · আগে VPN বন্ধ করুন।");
     showView("home");
     return;
   }
@@ -433,7 +437,7 @@ $("logoutBtn").addEventListener("click", async () => {
   state.order = null;
   packagesLoaded = false;
   showLogin();
-  toast("লগআউট হয়েছে।");
+  toast("Logged out. · লগআউট হয়েছে।");
 });
 document.querySelectorAll("#themeSeg button").forEach((b) =>
   b.addEventListener("click", () => applyTheme(b.dataset.themeChoice))
@@ -449,7 +453,7 @@ $("autostartSwitch").addEventListener("click", async () => {
   try {
     await invoke("set_autostart", { enabled: on });
     setSwitch($("autostartSwitch"), on);
-    toast(on ? "Windows শুরুর সাথে অ্যাপ খুলবে।" : "অটো-শুরু বন্ধ করা হয়েছে।");
+    toast(on ? "The app will start with Windows. · Windows শুরুর সাথে খুলবে।" : "Auto-start turned off. · অটো-শুরু বন্ধ করা হয়েছে।");
   } catch (e) {
     toast(String(e));
   }

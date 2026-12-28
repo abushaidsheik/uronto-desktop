@@ -1,6 +1,6 @@
 [package]
 name = "uronto-desktop"
-version = "0.1.6"
+version = "0.1.7"
 description = "Uronto VPN for Windows — Powered by ABS Computer"
 authors = ["ABS Computer"]
 edition = "2021"
