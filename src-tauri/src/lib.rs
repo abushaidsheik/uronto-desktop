@@ -97,6 +97,33 @@ async fn read_api(resp: reqwest::Response) -> Result<Value, String> {
         .and_then(|f| f.as_bool())
         .unwrap_or(true);
     if !status.is_success() || !ok {
+        // Device limit (one mobile + one computer + one browser): a token
+        // revoked by a newer sign-in on another computer comes back as
+        // 401 error="signed_in_elsewhere". The marker prefix lets the
+        // frontend stop the VPN and show the honest bilingual line on
+        // the login screen; a plain 401 keeps the previous behaviour.
+        // Package tiers (Mobile / Mobile+Computer / +Extension): login
+        // from a device outside the tier is refused with 403
+        // error="device_not_in_package" — show it honestly on the login
+        // screen (the frontend prints this string there), no fake login.
+        if value.get("error").and_then(|e| e.as_str()) == Some("device_not_in_package") {
+            let bn = value
+                .get("message_bn")
+                .and_then(|m| m.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("আপনার প্যাকেজে এই ডিভাইস নেই — প্যাকেজ আপগ্রেড করুন।");
+            return Err(format!(
+                "This device is not included in your package — please upgrade your package. · {bn}"
+            ));
+        }
+        if value.get("error").and_then(|e| e.as_str()) == Some("signed_in_elsewhere") {
+            return Err(
+                "signed_in_elsewhere: Signed in on another device — please sign in again. · \
+                 অন্য ডিভাইসে লগইন হয়েছে — আবার লগইন করুন।"
+                    .to_string(),
+            );
+        }
         return Err(server_message(&value).unwrap_or_else(|| {
             if status.as_u16() == 401 || status.as_u16() == 403 {
                 "লগইন মেয়াদ শেষ, আবার লগইন করুন।".to_string()
@@ -195,13 +222,33 @@ fn clear_token() {
 
 // ---------------------------------------------------------------- API cmds
 
+/// Computer name for the device-limit list (one mobile + one computer +
+/// one browser). Windows exposes it as COMPUTERNAME.
+fn device_name() -> String {
+    for var in ["COMPUTERNAME", "HOSTNAME"] {
+        if let Ok(name) = std::env::var(var) {
+            let name = name.trim().to_string();
+            if !name.is_empty() {
+                return name;
+            }
+        }
+    }
+    "Windows PC".to_string()
+}
+
 #[tauri::command]
 async fn login(state: State<'_, AppState>, identifier: String, password: String) -> Result<Value, String> {
     let client = http_client()?;
+    let name = device_name();
     let resp = send_retry(
         client
             .post(format!("{API_BASE}?action=login"))
-            .form(&[("identifier", identifier.trim()), ("password", password.as_str())]),
+            .form(&[
+                ("identifier", identifier.trim()),
+                ("password", password.as_str()),
+                ("device_name", name.as_str()),
+                ("device_type", "desktop"),
+            ]),
     )
     .await?;
     let value = read_api(resp).await?;

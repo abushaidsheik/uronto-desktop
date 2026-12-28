@@ -131,7 +131,48 @@ function renderMe(me) {
   $("accPkg").textContent = pkg;
   $("accDays").textContent =
     days != null && !isNaN(days) ? Math.max(days, 0) + " days · " + bnNum(Math.max(days, 0)) + " দিন" : "—";
+  renderDevices(me.devices);
   updateConnectHint();
+}
+
+/* Signed-in devices (optional me.devices; hidden when absent).
+   Device limit: one mobile + one computer + one browser.
+   Built with textContent only — device names come from the server. */
+function renderDevices(devices) {
+  const box = $("accDevices");
+  box.textContent = "";
+  const list = Array.isArray(devices) ? devices : [];
+  box.classList.toggle("hidden", !list.length);
+  if (!list.length) return;
+  const head = document.createElement("div");
+  head.className = "kv";
+  const headLabel = document.createElement("span");
+  headLabel.textContent = "Devices · ডিভাইস";
+  const headVal = document.createElement("b");
+  headVal.textContent = "1 mobile + 1 computer + 1 browser";
+  head.append(headLabel, headVal);
+  box.appendChild(head);
+  const labels = {
+    android: "Mobile · মোবাইল", mobile: "Mobile · মোবাইল", phone: "Mobile · মোবাইল",
+    desktop: "Computer · কম্পিউটার", windows: "Computer · কম্পিউটার",
+    computer: "Computer · কম্পিউটার", pc: "Computer · কম্পিউটার",
+    extension: "Browser · ব্রাউজার", browser: "Browser · ব্রাউজার",
+  };
+  list.forEach((d) => {
+    const type = String(d.device_type || d.type || "").toLowerCase();
+    const row = document.createElement("div");
+    row.className = "kv";
+    const label = document.createElement("span");
+    label.textContent = labels[type] || d.device_type || d.type || "Device · ডিভাইস";
+    const val = document.createElement("b");
+    let text = d.device_name || d.name || d.model || "—";
+    if (d.is_current || d.current || d.this_device) text += " (This device · এই ডিভাইস)";
+    const seen = d.last_seen || d.last_seen_at || d.updated_at;
+    if (seen) text += " · " + seen;
+    val.textContent = text;
+    row.append(label, val);
+    box.appendChild(row);
+  });
 }
 
 async function refreshMe(silent) {
@@ -140,9 +181,65 @@ async function refreshMe(silent) {
     renderMe(me);
     return true;
   } catch (e) {
-    if (!silent) toast(String(e));
+    const msg = String(e);
+    if (msg.includes("signed_in_elsewhere")) {
+      // Device limit: this computer's token was revoked by a newer
+      // sign-in (Rust already dropped the token). Stop the VPN if it is
+      // running, then show the honest line on the login screen.
+      try {
+        const s = await invoke("vpn_status");
+        if (s.connected) await invoke("vpn_disconnect");
+      } catch (_) {
+        /* e.g. UAC cancelled — the login screen still tells the truth */
+      }
+      state.user = null;
+      state.order = null;
+      packagesLoaded = false;
+      showLogin();
+      const err = $("loginError");
+      err.textContent =
+        "Signed in on another device — please sign in again. · অন্য ডিভাইসে লগইন হয়েছে — আবার লগইন করুন।";
+      err.classList.remove("hidden");
+      pollStatus();
+      return false;
+    }
+    if (!silent) toast(msg);
     return false;
   }
+}
+
+/* Package device tier (Mobile / Mobile+Computer / +Extension), read
+   defensively: a ready-made label wins, else derive from
+   allowed_devices / device_types or includes_* flags. "" = not sent,
+   nothing invented. */
+function tierLabel(p) {
+  for (const k of ["tier_name", "device_tier_name", "tier_label", "devices_label",
+                   "device_label", "tier", "device_tier", "plan_tier"]) {
+    if (p[k] && String(p[k]).trim()) return String(p[k]).trim();
+  }
+  const kinds = new Set();
+  const norm = (raw) => {
+    raw = String(raw || "").toLowerCase();
+    if (["android", "mobile", "phone"].includes(raw)) kinds.add("mobile");
+    else if (["desktop", "windows", "computer", "pc"].includes(raw)) kinds.add("computer");
+    else if (["extension", "browser"].includes(raw)) kinds.add("extension");
+  };
+  for (const k of ["allowed_devices", "device_types", "devices", "allowed_device_types"]) {
+    if (Array.isArray(p[k])) p[k].forEach((d) => norm(d && typeof d === "object" ? d.device_type || d.type : d));
+  }
+  if (p.includes_mobile || p.allow_mobile || p.mobile) kinds.add("mobile");
+  if (p.includes_computer || p.includes_desktop || p.allow_desktop || p.desktop) kinds.add("computer");
+  if (p.includes_extension || p.includes_browser || p.allow_extension || p.extension) kinds.add("extension");
+  if (!kinds.size) return "";
+  if (kinds.size === 1 && kinds.has("mobile")) return "Mobile · মোবাইল";
+  if (kinds.size === 2 && kinds.has("mobile") && kinds.has("computer"))
+    return "Mobile + Computer · মোবাইল + কম্পিউটার";
+  if (kinds.has("mobile") && kinds.has("computer") && kinds.has("extension"))
+    return "Mobile + Computer + Extension · মোবাইল + কম্পিউটার + এক্সটেনশন";
+  return ["mobile", "computer", "extension"]
+    .filter((k) => kinds.has(k))
+    .map((k) => k[0].toUpperCase() + k.slice(1))
+    .join(" + ");
 }
 
 let packagesLoaded = false;
@@ -179,7 +276,10 @@ async function loadPackages() {
         "<ul></ul><button class='btn-primary'>Buy / Renew · কিনুন / রিনিউ</button>";
       const badge = p.badge_bn || p.badge; if (badge) card.querySelector(".badge").textContent = badge;
       card.querySelector("h3").textContent = p.name_en || p.name_bn || p.name || "Package · প্যাকেজ";
-      card.querySelector(".days").textContent = p.duration_en || p.duration_bn || (p.days ? p.days + " days · " + bnNum(p.days) + " দিন" : "");
+      const tier = tierLabel(p);
+      card.querySelector(".days").textContent =
+        (p.duration_en || p.duration_bn || (p.days ? p.days + " days · " + bnNum(p.days) + " দিন" : "")) +
+        (tier ? " · " + tier : "");
       card.querySelector(".price").textContent = price ? "৳" + price : "";
       const old = card.querySelector(".old");
       if (old) old.textContent = "৳" + regular;
@@ -397,7 +497,9 @@ $("loginBtn").addEventListener("click", async () => {
     // or if the profile refresh hiccups, enter the app and say why.
     showApp();
     toast("Logged in. Welcome to Uronto VPN. · লগইন হয়েছে।");
-    if (!(await refreshMe(false))) {
+    if (!(await refreshMe(false)) && !$("appView").classList.contains("hidden")) {
+      // Skipped when refreshMe already sent us back to the login screen
+      // (signed_in_elsewhere) — its message must stay the visible one.
       toast("Logged in, but account info has not loaded yet — tap Refresh. · তথ্য আসেনি — রিফ্রেশ চাপুন।");
     }
     pollStatus();
