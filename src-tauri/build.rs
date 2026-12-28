@@ -5,8 +5,47 @@ use std::path::PathBuf;
 /// is installed together with the app). wireguard-windows is MIT-licensed,
 /// which permits redistribution with the copyright notice included
 /// (resources/WIREGUARD-LICENSE.txt). The downloaded file is only bundled
-/// after its Authenticode signature verifies as Valid with a WireGuard
-/// signer; a failed check fails the build instead of shipping a bad file.
+/// after WinVerifyTrust validates its Authenticode signature and the
+/// signer is WireGuard; a failed check fails the build instead of
+/// shipping a bad file. (Get-AuthenticodeSignature's PowerShell module is
+/// broken on the CI image, hence WinVerifyTrust directly.)
+const FETCH_SCRIPT: &str = r#"
+$ErrorActionPreference = 'Stop'
+$dest = $args[0]
+Invoke-WebRequest -Uri 'https://download.wireguard.com/windows-client/wireguard-installer.exe' -OutFile $dest -UseBasicParsing
+# Authenticode verification via WinVerifyTrust (Get-AuthenticodeSignature's
+# module is broken on the CI image). Result 0 = signature valid + trusted.
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+public static class Wvt {
+  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+  public struct WINTRUST_FILE_INFO { public uint cbStruct; public string pcwszFilePath; public IntPtr hFile; public IntPtr pgKnownSubject; }
+  [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+  public struct WINTRUST_DATA { public uint cbStruct; public IntPtr pPolicyCallbackData; public IntPtr pSIPClientData; public uint dwUIChoice; public uint fdwRevocationChecks; public uint dwUnionChoice; public IntPtr pFile; public uint dwStateAction; public IntPtr hWVTStateData; public string pwszURLReference; public uint dwProvFlags; public uint dwUIContext; public IntPtr pSignatureSettings; }
+  [DllImport("wintrust.dll", CharSet=CharSet.Unicode)]
+  public static extern int WinVerifyTrust(IntPtr hwnd, ref Guid pgActionID, ref WINTRUST_DATA pWVTData);
+  public static int Verify(string path) {
+    var fileInfo = new WINTRUST_FILE_INFO { cbStruct = (uint)Marshal.SizeOf(typeof(WINTRUST_FILE_INFO)), pcwszFilePath = path };
+    IntPtr pFile = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(WINTRUST_FILE_INFO)));
+    Marshal.StructureToPtr(fileInfo, pFile, false);
+    var data = new WINTRUST_DATA { cbStruct = (uint)Marshal.SizeOf(typeof(WINTRUST_DATA)), dwUIChoice = 2, fdwRevocationChecks = 0, dwUnionChoice = 1, pFile = pFile, dwStateAction = 0, dwProvFlags = 0x1000 };
+    var action = new Guid("{00AAC56B-CD44-11d0-8CC2-00C04FC295EE}");
+    int result = WinVerifyTrust(IntPtr.Zero, ref action, ref data);
+    Marshal.FreeHGlobal(pFile);
+    return result;
+  }
+}
+"@
+$result = [Wvt]::Verify($dest)
+Write-Output ("WINVERIFYTRUST=" + $result)
+if ($result -ne 0) { exit 2 }
+$cert = [System.Security.Cryptography.X509Certificates.X509Certificate]::CreateFromSignedFile($dest)
+Write-Output ("SIGNER=" + $cert.Subject)
+if ($cert.Subject -notmatch 'WireGuard') { exit 3 }
+exit 0
+"#;
+
 fn fetch_wireguard_installer() {
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let resources = manifest_dir.join("resources");
@@ -15,30 +54,21 @@ fn fetch_wireguard_installer() {
 
     #[cfg(windows)]
     {
-        let script = format!(
-            "$ErrorActionPreference='Stop'; \
-             Import-Module Microsoft.PowerShell.Security -ErrorAction Stop; \
-             Invoke-WebRequest -Uri 'https://download.wireguard.com/windows-client/wireguard-installer.exe' -OutFile '{dest}' -UseBasicParsing; \
-             $s = Get-AuthenticodeSignature -FilePath '{dest}'; \
-             $subject = ''; if ($s.SignerCertificate) {{ $subject = $s.SignerCertificate.Subject }}; \
-             Write-Output ('STATUS=' + $s.Status); \
-             Write-Output ('SIGNER=' + $subject); \
-             if ($s.Status -ne 'Valid') {{ exit 2 }}; \
-             if ($subject -notmatch 'WireGuard') {{ exit 3 }}; \
-             exit 0",
-            dest = dest.to_string_lossy().replace('\'', "''")
-        );
+        let script_path = resources.join("fetch-wireguard.ps1");
+        std::fs::write(&script_path, FETCH_SCRIPT).expect("write fetch script");
         let output = std::process::Command::new("powershell.exe")
             .args([
                 "-NoProfile",
                 "-NonInteractive",
                 "-ExecutionPolicy",
                 "Bypass",
-                "-Command",
-                &script,
+                "-File",
+                &script_path.to_string_lossy(),
+                &dest.to_string_lossy(),
             ])
             .output()
             .expect("run PowerShell to fetch WireGuard installer");
+        let _ = std::fs::remove_file(&script_path);
         if !output.status.success() {
             let detail = format!(
                 "code={:?} stdout={} stderr={}",
@@ -63,8 +93,6 @@ fn fetch_wireguard_installer() {
 
     #[cfg(not(windows))]
     {
-        // Non-Windows builds never produce the NSIS installer; keep a
-        // placeholder so resource validation does not break local checks.
         if !dest.exists() {
             std::fs::write(&dest, b"placeholder - real file fetched on Windows CI\n")
                 .expect("write placeholder");
