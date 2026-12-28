@@ -12,7 +12,7 @@
         "minHeight": 600,
         "minWidth": 860,
         "resizable": true,
-        "title": "Uronto VPN — Powered by ABS Computer",
+        "title": "Uronto VPN \u2014 Powered by ABS Computer",
         "width": 1040
       }
     ],
@@ -26,14 +26,14 @@
     "category": "Utility",
     "copyright": "Powered by ABS Computer",
     "icon": [
-      "icons/32x32.png",
-      "icons/128x128.png",
-      "icons/128x128@2x.png",
-      "icons/icon.ico"
+      "icons/32x32-v2.png",
+      "icons/128x128-v2.png",
+      "icons/128x128@2x-v2.png",
+      "icons/icon-v2.ico"
     ],
     "longDescription": "Uronto VPN (Powered by ABS Computer): one-button Bangladesh VPN for expatriates. Connects through the official WireGuard tunnel service on Windows.",
     "publisher": "ABS Computer",
-    "shortDescription": "Uronto VPN — Bangladesh VPN + Smart DNS for expatriates",
+    "shortDescription": "Uronto VPN \u2014 Bangladesh VPN + Smart DNS for expatriates",
     "targets": [
       "nsis"
     ],
@@ -43,7 +43,9 @@
         "languages": [
           "English"
         ],
-        "installerHooks": "./installer-hooks.nsh"
+        "installerHooks": "./installer-hooks.nsh",
+        "installerIcon": "icons/icon-v2.ico",
+        "uninstallerIcon": "icons/icon-v2.ico"
       }
     },
     "resources": {
@@ -57,5 +59,5 @@
   },
   "identifier": "com.abscomputer.uronto.desktop",
   "productName": "Uronto VPN",
-  "version": "0.1.9"
+  "version": "0.1.10"
 }
