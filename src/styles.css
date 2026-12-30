@@ -149,7 +149,7 @@ h1{font-size:19px;font-weight:800;letter-spacing:.2px}
 
 .hero{flex:1;min-height:0;border:1px solid var(--border);border-radius:26px;background:var(--panel);
   backdrop-filter:blur(14px);box-shadow:var(--shadow);display:flex;flex-direction:column;align-items:center;
-  justify-content:center;gap:clamp(2px,.8dvh,6px);padding:clamp(10px,2dvh,18px);position:relative;overflow:hidden}
+  justify-content:center;gap:clamp(1px,.5dvh,4px);padding:clamp(8px,1.4dvh,14px);position:relative;overflow:hidden}
 .hero>*{flex:none}
 .hero::before{content:"";position:absolute;inset:0;pointer-events:none;
   background:radial-gradient(520px 300px at 50% 42%,rgba(0,214,143,.13),transparent 65%)}
@@ -158,7 +158,7 @@ h1{font-size:19px;font-weight:800;letter-spacing:.2px}
 .server-city .bn{font-size:.62em;font-weight:600}
 
 /* big glowing connect ring */
-.ring-wrap{position:relative;width:min(248px,29dvh);aspect-ratio:1;margin:clamp(2px,1.2dvh,10px) 0 2px}
+.ring-wrap{position:relative;width:min(205px,25dvh);aspect-ratio:1;margin:clamp(2px,1.2dvh,10px) 0 2px}
 .ring-wrap .halo{position:absolute;inset:-16%;border-radius:50%;opacity:0;transition:opacity .6s;pointer-events:none;
   background:radial-gradient(circle,var(--glow),transparent 65%);filter:blur(6px)}
 .ring-wrap svg.ring-svg{position:absolute;inset:0;width:100%;height:100%;transform:rotate(-90deg);pointer-events:none}
@@ -191,12 +191,12 @@ h1{font-size:19px;font-weight:800;letter-spacing:.2px}
 .hint{font-size:12px;color:var(--muted);text-align:center}
 
 /* cards */
-.cols{display:grid;grid-template-columns:1fr 1fr;gap:16px;flex:none}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:12px;flex:none}
 .card{border:1px solid var(--border);border-radius:22px;background:var(--panel);backdrop-filter:blur(14px);
-  box-shadow:var(--card-shadow);padding:18px 20px}
-.card h3{font-size:15px;font-weight:800;margin-bottom:13px}
+  box-shadow:var(--card-shadow);padding:13px 18px}
+.card h3{font-size:15px;font-weight:800;margin-bottom:8px}
 .card h3 .bn{color:var(--muted);font-size:13px}
-.srv{display:flex;align-items:center;gap:13px;padding:13px 14px;border-radius:16px;margin-bottom:9px;
+.srv{display:flex;align-items:center;gap:13px;padding:9px 13px;border-radius:16px;margin-bottom:7px;
   border:1px solid var(--border);background:var(--panel);transition:.25s}
 .srv:last-child{margin-bottom:0}
 .srv.on{border-color:rgba(0,214,143,.55);background:linear-gradient(90deg,rgba(0,144,255,.14),rgba(0,214,143,.14))}
@@ -210,14 +210,15 @@ h1{font-size:19px;font-weight:800;letter-spacing:.2px}
 .ping{margin-left:auto;font-size:12px;font-weight:800;color:var(--accent);white-space:nowrap;text-align:right}
 .ping.muted{color:var(--muted)}
 .kv{display:flex;justify-content:space-between;align-items:center;gap:14px;
-  padding:9px 0;border-bottom:1px dashed var(--border);font-size:13.5px}
+  padding:5px 0;border-bottom:1px dashed var(--border);font-size:13.5px}
 .kv:last-of-type{border-bottom:0}
 .kv>span{color:var(--muted)}
 .kv b{text-align:right}
 .host{display:flex;align-items:center;gap:8px;min-width:0}
 .host code{font-family:Consolas,monospace;font-size:12.5px;color:var(--text);
   word-break:break-all;text-align:right}
-.row-btns{display:flex;gap:10px;margin-top:13px;flex-wrap:wrap}
+.row-btns{display:flex;gap:10px;margin-top:8px;flex-wrap:wrap}
+#smartDnsBtn{width:100%;margin:8px 0 0;padding:11px;font-size:14px}
 
 /* ---------- packages / account / settings ---------- */
 .pkg-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:16px;padding-bottom:6px}
@@ -265,6 +266,11 @@ h1{font-size:19px;font-weight:800;letter-spacing:.2px}
   .srv b{font-size:13.5px}
 }
 /* short windows: shrink everything around the hero so nothing is clipped */
+@media(max-height:900px){
+  .hint{display:none}
+  .server-city{font-size:clamp(20px,3.6dvh,30px)}
+  .ring-wrap{width:min(190px,23dvh)}
+}
 @media(max-height:840px){
   .card{padding:14px 18px}
   .card h3{margin-bottom:9px}
