@@ -429,9 +429,12 @@ async function refreshSmartDns() {
   try {
     const s = await invoke("smart_dns_status");
     state.smartDns = !!s.enabled;
-    if (!s.supported && !state.smartDns)
+    state.smartDnsMode = s.mode || "";
+    if (state.smartDns)
       $("smartDnsState").textContent =
-        "This Windows is too old for Smart DNS — Windows 11 (24H2 or newer) is needed; use the VPN until then. · এই Windows পুরনো — Windows 11 (24H2+) লাগবে, ততদিন VPN ব্যবহার করুন।";
+        state.smartDnsMode === "browser"
+          ? "Smart DNS is ON in Chrome/Edge (Secure DNS) — reopen the browser, then open IVAC. Keep the Extension OFF. · Smart DNS Chrome/Edge-এ চালু — ব্রাউজার আবার খুলে IVAC খুলুন, Extension OFF রাখুন।"
+          : "Smart DNS is ON — reopen Chrome, then open IVAC. Keep the Extension OFF and VPN disconnected. · Smart DNS চালু — Chrome আবার খুলে IVAC খুলুন।";
   } catch (_) {}
   renderSmartDns();
 }
@@ -457,6 +460,7 @@ async function toggleSmartDns() {
       enabled: turningOn,
     });
     state.smartDns = !!s.enabled;
+    state.smartDnsMode = s.mode || "";
     toast(
       state.smartDns
         ? "Smart DNS is ON — reopen Chrome, then open IVAC. Keep the Extension OFF. · Smart DNS চালু — Chrome আবার খুলে IVAC খুলুন।"
