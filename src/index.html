@@ -150,6 +150,7 @@
             <span class="host"><code id="hostname">—</code>
             <button class="btn-mini" id="copyHost">Copy · কপি</button></span>
           </div>
+          <button class="btn-ghost" id="smartDnsBtn" style="width:100%;margin-bottom:8px">Smart DNS: OFF · চালু করুন (VPN ছাড়া IVAC)</button>
           <div class="row-btns">
             <button class="btn-ghost" id="refreshBtn">Refresh · রিফ্রেশ</button>
             <button class="btn-solid" data-open="https://abs-computer.com/uronto-vpn.php">Renew / Buy · রিনিউ</button>
@@ -202,6 +203,10 @@
             <button data-mode-choice="smart">Smart · দ্রুত</button>
             <button data-mode-choice="full">Full · সব</button>
           </div>
+        </div>
+        <div class="set">
+          <div>Smart DNS (no VPN) · Smart DNS (VPN ছাড়া)<small id="smartDnsState">One tap sets this computer's DNS to your Uronto Smart DNS — IVAC and bKash web work without the VPN, everything else stays full speed. Nagad/TallyPay still need the VPN. Keep the browser Extension OFF and the VPN disconnected while it is on; reopen Chrome after switching. Windows permission (UAC) will be asked. · এক চাপেই কম্পিউটারের DNS বসে যাবে — VPN ছাড়াই IVAC চলবে, বাকি সব পুরো স্পিডে। Nagad/TallyPay-তে VPN-ই লাগবে। চালু থাকলে Extension OFF ও VPN Disconnect রাখুন; বদলের পর Chrome আবার খুলুন।</small></div>
+          <button class="sw" id="smartDnsSwitch" role="switch" aria-checked="false"><i></i></button>
         </div>
         <div class="set">
           <div>Minimize to tray · ট্রে-তে থাকা<small>Closing the window keeps the app in the tray; the VPN stays connected. · জানালা বন্ধ করলেও অ্যাপ ট্রে-তে থাকবে</small></div>

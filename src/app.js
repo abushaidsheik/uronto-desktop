@@ -14,6 +14,8 @@ const state = {
   connected: false,
   wireguardInstalled: true,
   busy: false,
+  smartDns: false,
+  smartDnsBusy: false,
   updateUrl: "",
 };
 
@@ -413,6 +415,62 @@ async function toggleVpn() {
   }
 }
 
+/* ------------------------------------------------------------ Smart DNS */
+function renderSmartDns() {
+  setSwitch($("smartDnsSwitch"), state.smartDns);
+  $("smartDnsBtn").textContent = state.smartDnsBusy
+    ? "Smart DNS: working… · হচ্ছে…"
+    : state.smartDns
+      ? "Smart DNS: ON · বন্ধ করুন"
+      : "Smart DNS: OFF · চালু করুন (VPN ছাড়া IVAC)";
+  $("smartDnsBtn").disabled = state.smartDnsBusy;
+}
+async function refreshSmartDns() {
+  try {
+    const s = await invoke("smart_dns_status");
+    state.smartDns = !!s.enabled;
+    if (!s.supported && !state.smartDns)
+      $("smartDnsState").textContent =
+        "This Windows is too old for Smart DNS — Windows 11 (24H2 or newer) is needed; use the VPN until then. · এই Windows পুরনো — Windows 11 (24H2+) লাগবে, ততদিন VPN ব্যবহার করুন।";
+  } catch (_) {}
+  renderSmartDns();
+}
+async function toggleSmartDns() {
+  if (state.smartDnsBusy) return;
+  const turningOn = !state.smartDns;
+  if (turningOn) {
+    if (state.connected) {
+      toast("Disconnect the VPN first, then turn Smart DNS on. · আগে VPN Disconnect করুন।");
+      showView("home");
+      return;
+    }
+    if (!state.order || !isActiveOrder(state.order)) {
+      toast("No active package — renew and try again. · চালু প্যাকেজ নেই — রিনিউ করুন।");
+      return;
+    }
+  }
+  state.smartDnsBusy = true;
+  renderSmartDns();
+  try {
+    const s = await invoke("smart_dns_set", {
+      hostname: (state.order && state.order.hostname) || "",
+      enabled: turningOn,
+    });
+    state.smartDns = !!s.enabled;
+    toast(
+      state.smartDns
+        ? "Smart DNS is ON — reopen Chrome, then open IVAC. Keep the Extension OFF. · Smart DNS চালু — Chrome আবার খুলে IVAC খুলুন।"
+        : "Smart DNS is OFF — your previous DNS is back. · Smart DNS বন্ধ — আগের DNS ফিরে এসেছে।"
+    );
+  } catch (e) {
+    toast(String(e));
+  } finally {
+    state.smartDnsBusy = false;
+    renderSmartDns();
+    refreshSmartDns();
+  }
+}
+
 /* ------------------------------------------------------------ update */
 async function checkUpdate(manual) {
   try {
@@ -476,6 +534,7 @@ async function init() {
     showLogin();
   }
   await pollStatus();
+  refreshSmartDns();
   if (!state.wireguardInstalled) ensureWireguard();
   setInterval(pollStatus, 10000);
   checkUpdate(false);
@@ -506,6 +565,7 @@ $("loginBtn").addEventListener("click", async () => {
       toast("Logged in, but account info has not loaded yet — tap Refresh. · তথ্য আসেনি — রিফ্রেশ চাপুন।");
     }
     pollStatus();
+    refreshSmartDns();
     checkUpdate(false);
   } catch (e) {
     err.textContent = String(e);
@@ -540,6 +600,8 @@ document.querySelectorAll(".menu-item").forEach((b) =>
   b.addEventListener("click", () => showView(b.dataset.view))
 );
 $("powerBtn").addEventListener("click", toggleVpn);
+$("smartDnsBtn").addEventListener("click", toggleSmartDns);
+$("smartDnsSwitch").addEventListener("click", toggleSmartDns);
 $("wgRetryBtn").addEventListener("click", ensureWireguard);
 $("refreshBtn").addEventListener("click", async () => {
   if (await refreshMe(false)) toast("Refreshed. · তথ্য রিফ্রেশ হয়েছে।");
@@ -556,6 +618,11 @@ $("copyHost").addEventListener("click", async () => {
   }
 });
 $("logoutBtn").addEventListener("click", async () => {
+  if (state.smartDns) {
+    toast("Turn Smart DNS off first (Settings), then log out. · আগে Smart DNS বন্ধ করুন (Settings)।");
+    showView("settings");
+    return;
+  }
   if (state.connected) {
     toast("Disconnect the VPN first, then log out. · আগে VPN বন্ধ করুন।");
     showView("home");
