@@ -63,6 +63,8 @@ pub struct AppState {
     /// persistent store; this cache guarantees the session works for the
     /// running app even if the credential store misbehaves.
     token: Mutex<Option<String>>,
+    /// Local Smart DNS forwarder (v0.1.16), when running.
+    smart_dns_fwd: Mutex<Option<FwdHandle>>,
 }
 
 // ------------------------------------------------------------------ helpers
@@ -727,19 +729,33 @@ async fn vpn_disconnect() -> Result<VpnStatus, String> {
 }
 
 // ------------------------------------------------------------- Smart DNS
-// One-button Smart DNS for Windows (owner request 2026-12-31): the same
-// DoT hostname the phone uses, set on the PC so IVAC/bKash-web work
-// without the VPN tunnel slowing everything else. Nagad/TallyKhata/
-// TallyPay stay VPN-only — they are not in the Smart DNS list and this
-// code never adds them. Turning it on needs one UAC prompt; the previous
-// DNS of every adapter (and Chrome/Edge Secure-DNS policy) is backed up
-// first and restored exactly on turn-off. Any failure mid-way rolls
-// back inside the elevated script, so the PC is never left without DNS.
+// One-button Smart DNS (v0.1.16, owner decision 2026-12-31 after the
+// server-side DoH path failed repeatedly): NO server change and no
+// Windows-version tiers. The app itself runs a local DNS forwarder on
+// 127.0.0.1:53 (UDP+TCP, ::1 too when available); every query is sent
+// over DNS-over-TLS to the Dhaka server with SNI = the account hostname
+// — exactly what the phone's Private DNS does, so the server's SNI
+// allowlist and expiry rules apply unchanged. The elevated script only
+// points the adapters at 127.0.0.1 (previous DNS backed up first,
+// restored exactly on turn-off) and sets Chrome/Edge Secure DNS off so
+// the browser uses the system resolver. Nagad/TallyKhata/TallyPay stay
+// VPN-only — they are not in the Smart DNS list, nothing adds them.
+//
+// Crash safety: if the app dies while Smart DNS is on, adapter DNS
+// would point at a dead 127.0.0.1. Two nets: (1) on next app start the
+// forwarder restarts by itself from the saved state; (2) a SYSTEM
+// scheduled task (registered by the elevated ON script, removed on
+// OFF) checks every minute whether 127.0.0.1:53 answers and, if not,
+// restores the backed-up DNS and removes itself. If the DoT server is
+// unreachable for a query, the forwarder falls back to plain DNS so
+// the internet keeps working (a REFUSED answer from the server, e.g.
+// expired package, is passed through as-is — no fallback).
 const SMART_DNS_SERVER: &str = "160.250.37.140";
+const WATCHDOG_TASK: &str = "UrontoSmartDnsWatchdog";
 
 /// Accept the account hostname as shown in the app (full
 /// `<label>.dns.abs-computer.com`) or a bare label. Anything else is
-/// refused before it can reach a shell script.
+/// refused before it can reach a shell script or a TLS SNI.
 fn normalize_smart_dns_host(raw: &str) -> Result<String, String> {
     let host = raw.trim().trim_end_matches('.').to_lowercase();
     let label = host
@@ -761,7 +777,7 @@ fn normalize_smart_dns_host(raw: &str) -> Result<String, String> {
     Ok(format!("{label}.dns.abs-computer.com"))
 }
 
-fn smart_dns_paths(app: &tauri::AppHandle) -> Result<(PathBuf, PathBuf), String> {
+fn smart_dns_paths(app: &tauri::AppHandle) -> Result<(PathBuf, PathBuf, PathBuf), String> {
     let dir = app
         .path()
         .app_local_data_dir()
@@ -770,248 +786,255 @@ fn smart_dns_paths(app: &tauri::AppHandle) -> Result<(PathBuf, PathBuf), String>
     Ok((
         dir.join("smartdns-backup.json"),
         dir.join("smartdns-state.txt"),
+        dir.join("smartdns-watchdog.ps1"),
     ))
 }
 
-#[derive(Serialize)]
-struct SmartDnsStatus {
-    enabled: bool,
-    supported: bool,
-    mode: String,
+/// State file: line 1 = mode ("local" since v0.1.16; older builds wrote
+/// dot/doh/browser), line 2 = account hostname (local mode only, used
+/// to restart the forwarder after a crash/reopen). Per-user folder only.
+fn read_smart_dns_state(state: &PathBuf) -> (String, String) {
+    let text = std::fs::read_to_string(state).unwrap_or_default();
+    let mut lines = text.lines();
+    let mode = lines.next().unwrap_or("").trim().to_string();
+    let host = lines.next().unwrap_or("").trim().to_string();
+    (mode, host)
 }
 
-#[tauri::command]
-fn smart_dns_status(app: tauri::AppHandle) -> SmartDnsStatus {
-    let script = format!(
-        "$b=[Environment]::OSVersion.Version.Build; \
-         $dns=(Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | \
-         ForEach-Object {{ $_.ServerAddresses }}) -join ','; \
-         Write-Output \"BUILD=$b\"; Write-Output \"DNS=$dns\""
-    );
-    let out = hidden_command("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .output();
-    let (mut build, mut dns) = (0u32, String::new());
-    if let Ok(o) = out {
-        for line in String::from_utf8_lossy(&o.stdout).lines() {
-            if let Some(v) = line.trim().strip_prefix("BUILD=") {
-                build = v.trim().parse().unwrap_or(0);
-            }
-            if let Some(v) = line.trim().strip_prefix("DNS=") {
-                dns = v.trim().to_string();
+// ------------------------------------------------- local DNS forwarder
+
+struct FwdHandle {
+    stop: std::sync::Arc<AtomicBool>,
+    host: String,
+}
+
+fn dot_tls_config() -> std::sync::Arc<rustls::ClientConfig> {
+    use std::sync::OnceLock;
+    static CFG: OnceLock<std::sync::Arc<rustls::ClientConfig>> = OnceLock::new();
+    CFG.get_or_init(|| {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        std::sync::Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .expect("tls versions")
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        )
+    })
+    .clone()
+}
+
+/// One DNS query over TLS to the Dhaka server, SNI = account hostname
+/// (certificate is the wildcard for *.dns.abs-computer.com, validated
+/// against that name). DoT framing: 2-byte length prefix.
+fn dot_query(host: &str, query: &[u8]) -> Result<Vec<u8>, String> {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    let addr: std::net::SocketAddr = format!("{SMART_DNS_SERVER}:853")
+        .parse()
+        .map_err(|_| "server addr".to_string())?;
+    let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+        .map_err(|e| format!("connect: {e}"))?;
+    tcp.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    tcp.set_write_timeout(Some(Duration::from_secs(5))).ok();
+    tcp.set_nodelay(true).ok();
+    let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
+        .map_err(|_| "bad hostname".to_string())?;
+    let conn = rustls::ClientConnection::new(dot_tls_config(), server_name)
+        .map_err(|e| format!("tls: {e}"))?;
+    let mut stream = rustls::StreamOwned::new(conn, tcp);
+    let len = u16::try_from(query.len()).map_err(|_| "query too large".to_string())?;
+    stream
+        .write_all(&len.to_be_bytes())
+        .and_then(|_| stream.write_all(query))
+        .and_then(|_| stream.flush())
+        .map_err(|e| format!("send: {e}"))?;
+    let mut len_buf = [0u8; 2];
+    stream
+        .read_exact(&mut len_buf)
+        .map_err(|e| format!("recv: {e}"))?;
+    let resp_len = u16::from_be_bytes(len_buf) as usize;
+    if resp_len == 0 || resp_len > 65535 {
+        return Err("bad response length".to_string());
+    }
+    let mut resp = vec![0u8; resp_len];
+    stream
+        .read_exact(&mut resp)
+        .map_err(|e| format!("recv: {e}"))?;
+    Ok(resp)
+}
+
+/// Plain-DNS fallback, only when the DoT transport itself fails, so a
+/// server outage never takes the whole PC offline.
+fn plain_fallback(query: &[u8]) -> Option<Vec<u8>> {
+    use std::net::UdpSocket;
+    for upstream in ["1.1.1.1:53", "8.8.8.8:53"] {
+        let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+        sock.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
+        if sock.send_to(query, upstream).is_err() {
+            continue;
+        }
+        let mut buf = [0u8; 4096];
+        if let Ok((n, _)) = sock.recv_from(&mut buf) {
+            if n >= 12 && buf[0..2] == query[0..2] {
+                return Some(buf[..n].to_vec());
             }
         }
     }
-    let mode = smart_dns_paths(&app)
-        .ok()
-        .and_then(|(_, state)| std::fs::read_to_string(state).ok())
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-    let _ = build;
-    SmartDnsStatus {
-        enabled: !mode.is_empty() || dns.split(',').any(|d| d.trim() == SMART_DNS_SERVER),
-        // v0.1.15: every Windows works — 24H2+ DoT, older Win11 DoH
-        // (netsh), Win10/old builds Chrome/Edge Secure DNS (DoH policy).
-        supported: true,
-        mode,
+    None
+}
+
+fn servfail(query: &[u8]) -> Vec<u8> {
+    // Header + question only, QR+RA set, rcode SERVFAIL.
+    let mut end = 12usize;
+    while end < query.len() && query[end] != 0 {
+        end += query[end] as usize + 1;
+    }
+    end = (end + 5).min(query.len());
+    let mut resp = query[..end.max(12.min(query.len()))].to_vec();
+    if resp.len() >= 12 {
+        resp[2] = 0x81;
+        resp[3] = 0x82;
+        resp[6] = 0;
+        resp[7] = 0;
+        resp[8] = 0;
+        resp[9] = 0;
+        resp[10] = 0;
+        resp[11] = 0;
+    }
+    resp
+}
+
+fn forward_query(host: &str, query: &[u8]) -> Vec<u8> {
+    if query.len() < 12 {
+        return servfail(query);
+    }
+    match dot_query(host, query) {
+        Ok(resp) if resp.len() >= 12 => resp,
+        _ => plain_fallback(query).unwrap_or_else(|| servfail(query)),
     }
 }
 
-/// Elevated PowerShell that turns Smart DNS ON. Placeholders are filled
-/// with validated values only (hostname regex above, our own paths).
-/// Tiers (v0.1.15, owner PC is pre-24H2): build >= 26100 DoT system-wide;
-/// older Windows 11 (>= 22000) Windows DoH (netsh dohtemplate) + browser
-/// policy; Windows 10 / older: Chrome/Edge Secure DNS policy only
-/// (DnsOverHttpsMode=secure + DnsOverHttpsTemplates), adapter DNS
-/// untouched so nothing else can break. DoH tiers first prove the server
-/// DoH endpoint answers IVAC with our IP (setup-doh-windows-v2.sh must
-/// have run on the VPS); if not, exit 33 with nothing changed.
-fn smart_dns_on_script(host: &str, backup: &PathBuf, state: &PathBuf) -> String {
-    r#"
-$ErrorActionPreference = 'Stop'
-$server = '__SERVER__'
-$hostName = '__HOST__'
-$backupPath = '__BACKUP__'
-$statePath = '__STATE__'
-$template = "https://$hostName/dns-query"
-$build = [Environment]::OSVersion.Version.Build
-function Get-PhysicalAdapters {
-  Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
-    $_.Status -eq 'Up' -and
-    $_.InterfaceDescription -notmatch 'WireGuard|TAP|Virtual|VPN|Loopback' -and
-    $_.Name -notmatch 'Uronto|WireGuard'
-  }
-}
-function Set-BrowserPolicy($mode, $templates) {
-  foreach ($path in @('HKLM:\SOFTWARE\Policies\Google\Chrome','HKLM:\SOFTWARE\Policies\Microsoft\Edge')) {
-    if ($null -eq $mode) {
-      Remove-ItemProperty -Path $path -Name 'DnsOverHttpsMode' -ErrorAction SilentlyContinue
-    } else {
-      New-Item -Path $path -Force | Out-Null
-      Set-ItemProperty -Path $path -Name 'DnsOverHttpsMode' -Value $mode
+fn build_dns_query(id: u16, name: &str) -> Vec<u8> {
+    let mut q = Vec::new();
+    q.extend_from_slice(&id.to_be_bytes());
+    q.extend_from_slice(&[0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    for label in name.split('.') {
+        q.push(label.len() as u8);
+        q.extend_from_slice(label.as_bytes());
     }
-    if ($null -eq $templates) {
-      Remove-ItemProperty -Path $path -Name 'DnsOverHttpsTemplates' -ErrorAction SilentlyContinue
-    } else {
-      New-Item -Path $path -Force | Out-Null
-      Set-ItemProperty -Path $path -Name 'DnsOverHttpsTemplates' -Value $templates
-    }
-  }
+    q.extend_from_slice(&[0x00, 0x00, 0x01, 0x00, 0x01]);
+    q
 }
+
+/// Prove the account hostname really gets Smart DNS answers (IVAC must
+/// resolve to our server IP) BEFORE any adapter is touched.
+fn verify_smart_dns(host: &str) -> Result<(), String> {
+    let resp = dot_query(host, &build_dns_query(0x5151, "appointment.ivacbd.com"))
+        .map_err(|e| format!("dot: {e}"))?;
+    let ip: Vec<u8> = SMART_DNS_SERVER
+        .split('.')
+        .map(|p| p.parse::<u8>().unwrap_or(0))
+        .collect();
+    let rcode_ok = resp.len() >= 12 && (resp[3] & 0x0f) == 0;
+    let has_ip = resp.windows(4).any(|w| w == ip.as_slice());
+    if rcode_ok && has_ip {
+        Ok(())
+    } else {
+        Err("verify: IVAC did not resolve to server IP".to_string())
+    }
+}
+
+/// Start UDP+TCP listeners on 127.0.0.1:53 (and ::1:53 if free).
+/// Returns the stop flag and whether IPv6 loopback is served.
+fn start_forwarder(host: String) -> Result<(std::sync::Arc<AtomicBool>, bool), String> {
+    use std::net::{TcpListener, UdpSocket};
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let udp = UdpSocket::bind("127.0.0.1:53").map_err(|e| format!("udp bind: {e}"))?;
+    let tcp = TcpListener::bind("127.0.0.1:53").map_err(|e| format!("tcp bind: {e}"))?;
+    let udp6 = UdpSocket::bind("[::1]:53").ok();
+    let tcp6 = TcpListener::bind("[::1]:53").ok();
+    let v6 = udp6.is_some() && tcp6.is_some();
+
+    let spawn_udp = |sock: UdpSocket| {
+        let stop = stop.clone();
+        let host = host.clone();
+        std::thread::spawn(move || {
+            sock.set_read_timeout(Some(Duration::from_millis(400))).ok();
+            let mut buf = [0u8; 4096];
+            while !stop.load(Ordering::Relaxed) {
+                match sock.recv_from(&mut buf) {
+                    Ok((n, peer)) => {
+                        let query = buf[..n].to_vec();
+                        let host = host.clone();
+                        let sock = match sock.try_clone() {
+                            Ok(s) => s,
+                            Err(_) => continue,
+                        };
+                        std::thread::spawn(move || {
+                            let resp = forward_query(&host, &query);
+                            let _ = sock.send_to(&resp, peer);
+                        });
+                    }
+                    Err(_) => continue,
+                }
+            }
+        });
+    };
+    let spawn_tcp = |listener: TcpListener| {
+        let stop = stop.clone();
+        let host = host.clone();
+        std::thread::spawn(move || {
+            listener.set_nonblocking(true).ok();
+            while !stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let host = host.clone();
+                        std::thread::spawn(move || {
+                            use std::io::{Read, Write};
+                            stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+                            let mut len_buf = [0u8; 2];
+                            if stream.read_exact(&mut len_buf).is_err() {
+                                return;
+                            }
+                            let len = u16::from_be_bytes(len_buf) as usize;
+                            if len == 0 || len > 65535 {
+                                return;
+                            }
+                            let mut query = vec![0u8; len];
+                            if stream.read_exact(&mut query).is_err() {
+                                return;
+                            }
+                            let resp = forward_query(&host, &query);
+                            if let Ok(resp_len) = u16::try_from(resp.len()) {
+                                let _ = stream.write_all(&resp_len.to_be_bytes());
+                                let _ = stream.write_all(&resp);
+                                let _ = stream.flush();
+                            }
+                        });
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(200)),
+                }
+            }
+        });
+    };
+    spawn_udp(udp);
+    spawn_tcp(tcp);
+    if let (Some(u6), Some(t6)) = (udp6, tcp6) {
+        spawn_udp(u6);
+        spawn_tcp(t6);
+    }
+    Ok((stop, v6))
+}
+
+// ------------------------------------------- elevated adapter scripts
+// Shared PowerShell: restore adapters + browser policy from the backup
+// (DHCP / policy removal when there is no backup). $backupPath must be
+// set by the including script. Used by ON rollback, OFF and watchdog.
+const RESTORE_PS: &str = r#"
 function Restore-FromBackup {
-  if (-not (Test-Path $backupPath)) { return }
-  $b = Get-Content $backupPath -Raw | ConvertFrom-Json
-  foreach ($a in @($b.adapters)) {
-    if (@($a.v4).Count -gt 0) {
-      Set-DnsClientServerAddress -InterfaceIndex $a.index -ServerAddresses @($a.v4) -ErrorAction SilentlyContinue
-    } else {
-      netsh interface ipv4 set dnsservers name="$($a.name)" source=dhcp | Out-Null
-    }
-    if (@($a.v6).Count -gt 0) {
-      Set-DnsClientServerAddress -InterfaceIndex $a.index -ServerAddresses @($a.v6) -ErrorAction SilentlyContinue
-    } else {
-      netsh interface ipv6 set dnsservers name="$($a.name)" source=dhcp | Out-Null
-    }
-  }
-  foreach ($p in @($b.policies)) {
-    $tpl = $null
-    if ($p.PSObject.Properties.Name -contains 'templates') { $tpl = $p.templates }
-    if ($null -eq $p.value) {
-      Remove-ItemProperty -Path $p.path -Name 'DnsOverHttpsMode' -ErrorAction SilentlyContinue
-    } else {
-      New-Item -Path $p.path -Force | Out-Null
-      Set-ItemProperty -Path $p.path -Name 'DnsOverHttpsMode' -Value $p.value
-    }
-    if ($null -eq $tpl) {
-      Remove-ItemProperty -Path $p.path -Name 'DnsOverHttpsTemplates' -ErrorAction SilentlyContinue
-    } else {
-      New-Item -Path $p.path -Force | Out-Null
-      Set-ItemProperty -Path $p.path -Name 'DnsOverHttpsTemplates' -Value $tpl
-    }
-  }
-}
-function Test-DoHEndpoint {
-  # Real DoH query for IVAC; answer must contain our server IP.
-  try {
-    $q = [System.Collections.Generic.List[byte]]::new()
-    $q.AddRange([byte[]](0x12,0x34,0x01,0x00,0x00,0x01,0x00,0x00,0x00,0x00,0x00,0x00))
-    foreach ($label in 'appointment.ivacbd.com'.Split('.')) {
-      $q.Add([byte]$label.Length)
-      $q.AddRange([System.Text.Encoding]::ASCII.GetBytes($label))
-    }
-    $q.AddRange([byte[]](0x00,0x00,0x01,0x00,0x01))
-    $b64 = [Convert]::ToBase64String($q.ToArray()).TrimEnd('=').Replace('+','-').Replace('/','_')
-    $tmp = [IO.Path]::Combine([IO.Path]::GetTempPath(), 'uronto-doh-test.bin')
-    & curl.exe -fsS --max-time 10 -H 'accept: application/dns-message' "$template`?dns=$b64" -o $tmp | Out-Null
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $tmp)) { return $false }
-    $bytes = [IO.File]::ReadAllBytes($tmp)
-    Remove-Item $tmp -ErrorAction SilentlyContinue
-    if ($bytes.Length -lt 12 -or ($bytes[3] -band 0x0f) -ne 0) { return $false }
-    $hex = [BitConverter]::ToString($bytes)
-    $ipHex = [BitConverter]::ToString([byte[]]($server.Split('.') | ForEach-Object { [byte]$_ }))
-    return $hex.Contains($ipHex)
-  } catch { return $false }
-}
-$createdBackup = $false
-try {
-  $adapters = @(Get-PhysicalAdapters)
-  if ($build -ge 22000 -and $adapters.Count -eq 0) { exit 25 }
-  if ($build -lt 26100 -and -not (Test-DoHEndpoint)) { exit 33 }
-  if (-not (Test-Path $backupPath)) {
-    $createdBackup = $true
-    $globalText = ''
-    if ($build -ge 22000) { $globalText = (netsh dnsclient show global | Out-String) }
-    $backup = [ordered]@{
-      adapters = @($adapters | ForEach-Object {
-        [ordered]@{
-          index = $_.ifIndex
-          name = $_.Name
-          v4 = @((Get-DnsClientServerAddress -InterfaceIndex $_.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses)
-          v6 = @((Get-DnsClientServerAddress -InterfaceIndex $_.ifIndex -AddressFamily IPv6 -ErrorAction SilentlyContinue).ServerAddresses)
-        }
-      })
-      policies = @('HKLM:\SOFTWARE\Policies\Google\Chrome','HKLM:\SOFTWARE\Policies\Microsoft\Edge') | ForEach-Object {
-        $item = Get-ItemProperty -Path $_ -ErrorAction SilentlyContinue
-        [ordered]@{ path = $_; value = $item.DnsOverHttpsMode; templates = $item.DnsOverHttpsTemplates }
-      }
-      dotBefore = [bool]($globalText -match '(?is)DNS over TLS[^:]*:\s*Enabled')
-      dohBefore = [bool]($globalText -match '(?is)DNS over HTTPS[^:]*:\s*Enabled')
-    }
-    $backup | ConvertTo-Json -Depth 5 | Set-Content -Path $backupPath -Encoding UTF8
-  }
-  if ($build -ge 26100) {
-    netsh dnsclient set global dot=yes doh=no | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'global' }
-    netsh dnsclient delete encryption server=$server | Out-Null
-    netsh dnsclient add encryption server=$server dothost="${hostName}:853" autoupgrade=yes udpfallback=no | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'encryption' }
-    foreach ($a in $adapters) {
-      Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses $server
-      Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses '::1' -ErrorAction SilentlyContinue
-    }
-    Set-BrowserPolicy 'off' $null
-    ipconfig /flushdns | Out-Null
-    Start-Sleep -Seconds 1
-    $answer = Resolve-DnsName 'appointment.ivacbd.com' -Type A -ErrorAction Stop
-    if (@($answer.IPAddress) -notcontains $server) { throw 'verify' }
-    Set-Content -Path $statePath -Value 'dot' -Encoding ASCII
-    exit 0
-  }
-  # Older Windows: browser Secure DNS (DoH) always; Windows DoH too on 11.
-  Set-BrowserPolicy 'secure' $template
-  $mode = 'browser'
-  if ($build -ge 22000) {
-    try {
-      netsh dnsclient set global doh=yes dot=no | Out-Null
-      if ($LASTEXITCODE -ne 0) { throw 'global' }
-      netsh dnsclient delete encryption server=$server | Out-Null
-      netsh dnsclient add encryption server=$server dohtemplate=$template autoupgrade=yes udpfallback=no | Out-Null
-      if ($LASTEXITCODE -ne 0) { throw 'encryption' }
-      foreach ($a in $adapters) {
-        Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses $server
-        Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses '::1' -ErrorAction SilentlyContinue
-      }
-      ipconfig /flushdns | Out-Null
-      Start-Sleep -Seconds 1
-      $answer = Resolve-DnsName 'appointment.ivacbd.com' -Type A -ErrorAction Stop
-      if (@($answer.IPAddress) -notcontains $server) { throw 'verify' }
-      $mode = 'doh'
-    } catch {
-      # Windows DoH failed: undo adapter/netsh, browser DoH still works.
-      Restore-FromBackup
-      Set-BrowserPolicy 'secure' $template
-      netsh dnsclient delete encryption server=$server | Out-Null
-      ipconfig /flushdns | Out-Null
-      $mode = 'browser'
-    }
-  }
-  Set-Content -Path $statePath -Value $mode -Encoding ASCII
-  exit 0
-} catch {
-  Restore-FromBackup
-  if ($build -ge 22000) { netsh dnsclient delete encryption server=$server | Out-Null }
-  ipconfig /flushdns | Out-Null
-  if ($createdBackup) { Remove-Item $backupPath -ErrorAction SilentlyContinue }
-  exit 31
-}
-"#
-    .replace("__SERVER__", SMART_DNS_SERVER)
-    .replace("__HOST__", host)
-    .replace("__BACKUP__", &backup.to_string_lossy().replace('\'', "''"))
-    .replace("__STATE__", &state.to_string_lossy().replace('\'', "''"))
-}
-
-/// Elevated PowerShell that turns Smart DNS OFF and restores the exact
-/// previous DNS/policy from the backup (DHCP when there is no backup,
-/// e.g. it was set by hand from the guide).
-fn smart_dns_off_script(backup: &PathBuf, state: &PathBuf) -> String {
-    r#"
-$ErrorActionPreference = 'Stop'
-$server = '__SERVER__'
-$backupPath = '__BACKUP__'
-$statePath = '__STATE__'
-$build = [Environment]::OSVersion.Version.Build
-try {
   if (Test-Path $backupPath) {
     $b = Get-Content $backupPath -Raw | ConvertFrom-Json
     foreach ($a in @($b.adapters)) {
@@ -1042,11 +1065,6 @@ try {
         Set-ItemProperty -Path $p.path -Name 'DnsOverHttpsTemplates' -Value $tpl
       }
     }
-    if ($build -ge 22000) {
-      $dot = if ($b.dotBefore) { 'yes' } else { 'no' }
-      $doh = if ($b.dohBefore) { 'yes' } else { 'no' }
-      netsh dnsclient set global dot=$dot doh=$doh | Out-Null
-    }
   } else {
     Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
       $_.Status -eq 'Up' -and $_.InterfaceDescription -notmatch 'WireGuard|TAP|Virtual|VPN|Loopback'
@@ -1059,35 +1077,215 @@ try {
       Remove-ItemProperty -Path $path -Name 'DnsOverHttpsTemplates' -ErrorAction SilentlyContinue
     }
   }
-  if ($build -ge 22000) { netsh dnsclient delete encryption server=$server | Out-Null }
+}
+"#;
+
+fn fill_paths(script: String, backup: &PathBuf, state: &PathBuf) -> String {
+    script
+        .replace("__BACKUP__", &backup.to_string_lossy().replace('\'', "''"))
+        .replace("__STATE__", &state.to_string_lossy().replace('\'', "''"))
+        .replace("__TASK__", WATCHDOG_TASK)
+}
+
+/// Watchdog run by the SYSTEM scheduled task every minute: if the state
+/// file says Smart DNS is on but 127.0.0.1:53 does not answer (app
+/// crashed/closed), restore the previous DNS and remove itself.
+fn watchdog_script(backup: &PathBuf, state: &PathBuf) -> String {
+    let script = format!(
+        r#"
+$ErrorActionPreference = 'SilentlyContinue'
+$backupPath = '__BACKUP__'
+$statePath = '__STATE__'
+if (-not (Test-Path $statePath)) {{
+  Unregister-ScheduledTask -TaskName '__TASK__' -Confirm:$false
+  exit 0
+}}
+function Test-LocalDns {{
+  try {{
+    $q = [System.Collections.Generic.List[byte]]::new()
+    $q.AddRange([byte[]](0x51,0x52,0x01,0x00,0x00,0x01,0x00,0x00,0x00,0x00,0x00,0x00))
+    foreach ($label in 'example.com'.Split('.')) {{
+      $q.Add([byte]$label.Length)
+      $q.AddRange([System.Text.Encoding]::ASCII.GetBytes($label))
+    }}
+    $q.AddRange([byte[]](0x00,0x00,0x01,0x00,0x01))
+    $udp = New-Object System.Net.Sockets.UdpClient
+    $udp.Client.ReceiveTimeout = 2500
+    $udp.Connect('127.0.0.1', 53)
+    [void]$udp.Send($q.ToArray(), $q.Count)
+    $ep = New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Any, 0)
+    $resp = $udp.Receive([ref]$ep)
+    $udp.Close()
+    return ($resp.Length -ge 12)
+  }} catch {{ return $false }}
+}}
+if (Test-LocalDns) {{ exit 0 }}
+Start-Sleep -Seconds 4
+if (Test-LocalDns) {{ exit 0 }}
+{RESTORE_PS}
+Restore-FromBackup
+ipconfig /flushdns | Out-Null
+Remove-Item $statePath -Force
+Remove-Item $backupPath -Force
+Unregister-ScheduledTask -TaskName '__TASK__' -Confirm:$false
+exit 0
+"#
+    );
+    fill_paths(script, backup, state)
+}
+
+/// Elevated ON: backup, adapters -> 127.0.0.1 (+::1 when served),
+/// browser Secure DNS off, register watchdog, verify IVAC through the
+/// local forwarder; any failure rolls back inside the script.
+fn smart_dns_on_script(
+    backup: &PathBuf,
+    state: &PathBuf,
+    watchdog: &PathBuf,
+    v6: bool,
+) -> String {
+    let script = format!(
+        r#"
+$ErrorActionPreference = 'Stop'
+$server = '__SERVER__'
+$backupPath = '__BACKUP__'
+$statePath = '__STATE__'
+$watchdogPath = '__WATCHDOG__'
+$useV6 = __V6__
+function Get-PhysicalAdapters {{
+  Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {{
+    $_.Status -eq 'Up' -and
+    $_.InterfaceDescription -notmatch 'WireGuard|TAP|Virtual|VPN|Loopback' -and
+    $_.Name -notmatch 'Uronto|WireGuard'
+  }}
+}}
+{RESTORE_PS}
+$createdBackup = $false
+try {{
+  $adapters = @(Get-PhysicalAdapters)
+  if ($adapters.Count -eq 0) {{ exit 25 }}
+  if (-not (Test-Path $backupPath)) {{
+    $createdBackup = $true
+    $backup = [ordered]@{{
+      adapters = @($adapters | ForEach-Object {{
+        [ordered]@{{
+          index = $_.ifIndex
+          name = $_.Name
+          v4 = @((Get-DnsClientServerAddress -InterfaceIndex $_.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses)
+          v6 = @((Get-DnsClientServerAddress -InterfaceIndex $_.ifIndex -AddressFamily IPv6 -ErrorAction SilentlyContinue).ServerAddresses)
+        }}
+      }})
+      policies = @('HKLM:\SOFTWARE\Policies\Google\Chrome','HKLM:\SOFTWARE\Policies\Microsoft\Edge') | ForEach-Object {{
+        $item = Get-ItemProperty -Path $_ -ErrorAction SilentlyContinue
+        [ordered]@{{ path = $_; value = $item.DnsOverHttpsMode; templates = $item.DnsOverHttpsTemplates }}
+      }}
+    }}
+    $backup | ConvertTo-Json -Depth 5 | Set-Content -Path $backupPath -Encoding UTF8
+  }}
+  foreach ($a in $adapters) {{
+    Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses '127.0.0.1'
+    if ($useV6) {{
+      Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses '::1' -ErrorAction SilentlyContinue
+    }}
+  }}
+  foreach ($path in @('HKLM:\SOFTWARE\Policies\Google\Chrome','HKLM:\SOFTWARE\Policies\Microsoft\Edge')) {{
+    New-Item -Path $path -Force | Out-Null
+    Set-ItemProperty -Path $path -Name 'DnsOverHttpsMode' -Value 'off'
+    Remove-ItemProperty -Path $path -Name 'DnsOverHttpsTemplates' -ErrorAction SilentlyContinue
+  }}
+  try {{
+    $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$watchdogPath`""
+    $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 1) -RepetitionDuration (New-TimeSpan -Days 365)
+    $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 2)
+    Register-ScheduledTask -TaskName '__TASK__' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+  }} catch {{
+    Restore-FromBackup
+    Unregister-ScheduledTask -TaskName '__TASK__' -Confirm:$false -ErrorAction SilentlyContinue
+    ipconfig /flushdns | Out-Null
+    if ($createdBackup) {{ Remove-Item $backupPath -ErrorAction SilentlyContinue }}
+    exit 34
+  }}
+  ipconfig /flushdns | Out-Null
+  Start-Sleep -Seconds 1
+  $answer = Resolve-DnsName 'appointment.ivacbd.com' -Type A -Server '127.0.0.1' -ErrorAction Stop
+  if (@($answer.IPAddress) -notcontains $server) {{ throw 'verify' }}
+  exit 0
+}} catch {{
+  if ($_.Exception.Message -eq 'verify' -or $createdBackup -or (Test-Path $backupPath)) {{
+    Restore-FromBackup
+  }}
+  Unregister-ScheduledTask -TaskName '__TASK__' -Confirm:$false -ErrorAction SilentlyContinue
+  ipconfig /flushdns | Out-Null
+  if ($createdBackup) {{ Remove-Item $backupPath -ErrorAction SilentlyContinue }}
+  exit 31
+}}
+"#
+    );
+    fill_paths(script, backup, state)
+        .replace("__SERVER__", SMART_DNS_SERVER)
+        .replace(
+            "__WATCHDOG__",
+            &watchdog.to_string_lossy().replace('\'', "''"),
+        )
+        .replace("__V6__", if v6 { "$true" } else { "$false" })
+}
+
+/// Elevated OFF: remove watchdog first, restore exact previous DNS and
+/// browser policy, clear leftover encryption entries from older builds.
+fn smart_dns_off_script(backup: &PathBuf, state: &PathBuf) -> String {
+    let script = format!(
+        r#"
+$ErrorActionPreference = 'Stop'
+$server = '__SERVER__'
+$backupPath = '__BACKUP__'
+$statePath = '__STATE__'
+$build = [Environment]::OSVersion.Version.Build
+{RESTORE_PS}
+try {{
+  Unregister-ScheduledTask -TaskName '__TASK__' -Confirm:$false -ErrorAction SilentlyContinue
+  Restore-FromBackup
+  if ($build -ge 22000) {{ netsh dnsclient delete encryption server=$server | Out-Null }}
   ipconfig /flushdns | Out-Null
   Remove-Item $statePath -ErrorAction SilentlyContinue
   Remove-Item $backupPath -ErrorAction SilentlyContinue
   exit 0
-} catch {
+}} catch {{
   exit 32
-}
+}}
 "#
-    .replace("__SERVER__", SMART_DNS_SERVER)
-    .replace("__BACKUP__", &backup.to_string_lossy().replace('\'', "''"))
-    .replace("__STATE__", &state.to_string_lossy().replace('\'', "''"))
+    );
+    fill_paths(script, backup, state).replace("__SERVER__", SMART_DNS_SERVER)
+}
+
+#[derive(Serialize)]
+struct SmartDnsStatus {
+    enabled: bool,
+    supported: bool,
+    mode: String,
 }
 
 #[tauri::command]
-async fn smart_dns_set(
-    app: tauri::AppHandle,
-    hostname: String,
-    enabled: bool,
-) -> Result<SmartDnsStatus, String> {
-    let (backup, state) = smart_dns_paths(&app)?;
-    let script = if enabled {
-        let host = normalize_smart_dns_host(&hostname)?;
-        smart_dns_on_script(&host, &backup, &state)
-    } else {
-        smart_dns_off_script(&backup, &state)
-    };
-    // The script contains the account hostname: per-user folder only,
-    // deleted right after it runs.
+fn smart_dns_status(app: tauri::AppHandle, state: State<'_, AppState>) -> SmartDnsStatus {
+    let (mode, _host) = smart_dns_paths(&app)
+        .map(|(_, state_path, _)| read_smart_dns_state(&state_path))
+        .unwrap_or_default();
+    let running = state.smart_dns_fwd.lock().unwrap().is_some();
+    SmartDnsStatus {
+        enabled: running || !mode.is_empty(),
+        // v0.1.16 local forwarder: every Windows version works.
+        supported: true,
+        mode: if running && mode.is_empty() {
+            "local".to_string()
+        } else {
+            mode
+        },
+    }
+}
+
+fn run_smart_dns_script(
+    app: &tauri::AppHandle,
+    script: String,
+) -> Result<i32, String> {
     let dir = app
         .path()
         .app_local_data_dir()
@@ -1096,50 +1294,137 @@ async fn smart_dns_set(
     std::fs::write(&script_path, script)
         .map_err(|e| format!("স্ক্রিপ্ট সেভ করা যায়নি: {e}"))?;
     let run_path = script_path.clone();
-    let code = tauri::async_runtime::spawn_blocking(move || {
-        run_elevated(
-            &PathBuf::from("powershell.exe"),
-            &[
-                "-NoProfile".to_string(),
-                "-NonInteractive".to_string(),
-                "-ExecutionPolicy".to_string(),
-                "Bypass".to_string(),
-                "-WindowStyle".to_string(),
-                "Hidden".to_string(),
-                "-File".to_string(),
-                run_path.to_string_lossy().to_string(),
-            ],
-        )
-    })
-    .await
-    .map_err(|_| "Smart DNS-এর কাজটি মাঝপথে থেমে গেছে।".to_string())?;
+    let result = run_elevated(
+        &PathBuf::from("powershell.exe"),
+        &[
+            "-NoProfile".to_string(),
+            "-NonInteractive".to_string(),
+            "-ExecutionPolicy".to_string(),
+            "Bypass".to_string(),
+            "-WindowStyle".to_string(),
+            "Hidden".to_string(),
+            "-File".to_string(),
+            run_path.to_string_lossy().to_string(),
+        ],
+    );
     let _ = std::fs::remove_file(&script_path);
-    match code {
-        Ok(0) => Ok(smart_dns_status(app)),
-        Ok(1223) => Err(
-            "Windows অনুমতি (UAC) বাতিল করা হয়েছে, তাই Smart DNS বদলায়নি। আবার চেষ্টা করে Yes দিন।"
-                .to_string(),
-        ),
-        Ok(33) => Err(
-            "Smart DNS-এর সার্ভার DoH এখনো চালু হয়নি, তাই পুরনো Windows-এ বসানো যায়নি — কিছুই বদলায়নি। সাপোর্টে জানান; ততদিন VPN ব্যবহার করুন।"
-                .to_string(),
-        ),
-        Ok(25) => Err(
-            "চালু নেটওয়ার্ক (Wi-Fi/Ethernet) পাওয়া যায়নি — ইন্টারনেট চালু করে আবার চেষ্টা করুন।"
-                .to_string(),
+    result
+}
+
+#[tauri::command]
+async fn smart_dns_set(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    hostname: String,
+    enabled: bool,
+) -> Result<SmartDnsStatus, String> {
+    let (backup, state_path, watchdog) = smart_dns_paths(&app)?;
+    if enabled {
+        let host = normalize_smart_dns_host(&hostname)?;
+        {
+            let current = state.smart_dns_fwd.lock().unwrap();
+            if let Some(handle) = current.as_ref() {
+                if handle.host == host {
+                    return Ok(smart_dns_status(app, state));
+                }
+            }
+        }
+        // Prove Smart DNS answers first; nothing changes on failure.
+        let verify_host = host.clone();
+        tauri::async_runtime::spawn_blocking(move || verify_smart_dns(&verify_host))
+            .await
+            .map_err(|_| "Smart DNS যাচাই মাঝপথে থেমে গেছে।".to_string())?
+            .map_err(|_| {
+                "Smart DNS সার্ভারে পৌঁছানো যায়নি বা প্যাকেজের মেয়াদ শেষ — কিছুই বদলায়নি। ইন্টারনেট ও প্যাকেজ দেখে আবার চেষ্টা করুন; ততদিন VPN ব্যবহার করুন।"
+                    .to_string()
+            })?;
+        // Replace a forwarder running for a different hostname.
+        if let Some(old) = state.smart_dns_fwd.lock().unwrap().take() {
+            old.stop.store(true, Ordering::Relaxed);
+            tokio::time::sleep(Duration::from_millis(600)).await;
+        }
+        let (stop, v6) = start_forwarder(host.clone()).map_err(|_| {
+            "কম্পিউটারের DNS পোর্ট (53) অন্য প্রোগ্রাম ব্যবহার করছে, তাই Smart DNS চালু হয়নি — কিছুই বদলায়নি। সাপোর্টে জানান।"
+                .to_string()
+        })?;
+        if let Err(e) = std::fs::write(&watchdog, watchdog_script(&backup, &state_path)) {
+            stop.store(true, Ordering::Relaxed);
+            return Err(format!("Smart DNS ফাইল সেভ করা যায়নি: {e}"));
+        }
+        let script = smart_dns_on_script(&backup, &state_path, &watchdog, v6);
+        let app2 = app.clone();
+        let code = tauri::async_runtime::spawn_blocking(move || {
+            run_smart_dns_script(&app2, script)
+        })
+        .await
+        .map_err(|_| "Smart DNS-এর কাজটি মাঝপথে থেমে গেছে।".to_string())?;
+        match code {
+            Ok(0) => {
+                let _ = std::fs::write(&state_path, format!("local\n{host}\n"));
+                *state.smart_dns_fwd.lock().unwrap() =
+                    Some(FwdHandle { stop, host });
+                Ok(smart_dns_status(app, state))
+            }
+            Ok(other) => {
+                stop.store(true, Ordering::Relaxed);
+                Err(match other {
+                    1223 => "Windows অনুমতি (UAC) বাতিল করা হয়েছে, তাই Smart DNS চালু হয়নি। আবার চেষ্টা করে Yes দিন।".to_string(),
+                    25 => "চালু নেটওয়ার্ক (Wi-Fi/Ethernet) পাওয়া যায়নি — ইন্টারনেট চালু করে আবার চেষ্টা করুন।".to_string(),
+                    34 => "Smart DNS-এর সুরক্ষা (watchdog) বসানো যায়নি, তাই চালু করা হয়নি — আগের DNS ফিরিয়ে দেওয়া হয়েছে। সাপোর্টে জানান।".to_string(),
+                    _ => "Smart DNS চালু করা যায়নি, আগের DNS ফিরিয়ে দেওয়া হয়েছে — ইন্টারনেট আগের মতোই চলবে। Extension OFF ও VPN Disconnect করে আবার চেষ্টা করুন; বারবার হলে সাপোর্টে জানান।".to_string(),
+                })
+            }
+            Err(e) => {
+                stop.store(true, Ordering::Relaxed);
+                Err(e)
+            }
+        }
+    } else {
+        // Restore adapters while the forwarder still answers; only then
+        // stop it. UAC cancel therefore leaves Smart DNS fully on.
+        let script = smart_dns_off_script(&backup, &state_path);
+        let app2 = app.clone();
+        let code = tauri::async_runtime::spawn_blocking(move || {
+            run_smart_dns_script(&app2, script)
+        })
+        .await
+        .map_err(|_| "Smart DNS-এর কাজটি মাঝপথে থেমে গেছে।".to_string())?;
+        match code {
+            Ok(0) => {
+                if let Some(handle) = state.smart_dns_fwd.lock().unwrap().take() {
+                    handle.stop.store(true, Ordering::Relaxed);
+                }
+                let _ = std::fs::remove_file(&watchdog);
+                Ok(smart_dns_status(app, state))
+            }
+            Ok(1223) => Err(
+                "Windows অনুমতি (UAC) বাতিল করা হয়েছে, তাই Smart DNS বন্ধ হয়নি — চালুই আছে। আবার চেষ্টা করে Yes দিন।"
+                    .to_string(),
             ),
-        Ok(31) => Err(
-            "Smart DNS চালু করা যায়নি, আগের DNS ফিরিয়ে দেওয়া হয়েছে — ইন্টারনেট আগের মতোই চলবে। Extension OFF ও VPN Disconnect করে আবার চেষ্টা করুন; বারবার হলে সাপোর্টে জানান।"
-                .to_string(),
-        ),
-        Ok(32) => Err(
-            "Smart DNS বন্ধ করা যায়নি — আবার চেষ্টা করুন; বারবার হলে সাপোর্টে জানান।"
-                .to_string(),
-        ),
-        Ok(other) => Err(format!(
-            "Smart DNS বদলানো যায়নি (code {other}) — আবার চেষ্টা করুন; বারবার হলে সাপোর্টে জানান।"
-        )),
-        Err(e) => Err(e),
+            Ok(_) => Err(
+                "Smart DNS বন্ধ করা যায়নি — আবার চেষ্টা করুন; বারবার হলে সাপোর্টে জানান।"
+                    .to_string(),
+            ),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+/// Crash/reopen recovery: if the saved state says local Smart DNS was
+/// on, restart the forwarder so adapter DNS (127.0.0.1) works again
+/// without the user touching anything. The watchdog covers the case
+/// where the app is never reopened.
+fn recover_smart_dns(app: &tauri::AppHandle) {
+    let Ok((_, state_path, _)) = smart_dns_paths(app) else {
+        return;
+    };
+    let (mode, host) = read_smart_dns_state(&state_path);
+    if mode != "local" || normalize_smart_dns_host(&host).is_err() {
+        return;
+    }
+    if let Ok((stop, _v6)) = start_forwarder(host.clone()) {
+        let state = app.state::<AppState>();
+        *state.smart_dns_fwd.lock().unwrap() = Some(FwdHandle { stop, host });
     }
 }
 
@@ -1310,8 +1595,11 @@ pub fn run() {
         .manage(AppState {
             minimize_to_tray: AtomicBool::new(true),
             token: Mutex::new(None),
+            smart_dns_fwd: Mutex::new(None),
         })
         .setup(|app| {
+            // Smart DNS crash/reopen recovery (see recover_smart_dns).
+            recover_smart_dns(app.handle());
             let show = MenuItem::with_id(app, "show", "Uronto VPN খুলুন", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "সম্পূর্ণ বন্ধ করুন", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show, &quit])?;
@@ -1378,7 +1666,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_smart_dns_host, transform_profile};
+    use super::{build_dns_query, normalize_smart_dns_host, servfail, transform_profile};
     const SAMPLE: &str = "[Interface]\nPrivateKey = X\nAddress = 10.8.0.10/32\nDNS = 10.8.0.1\n\n[Peer]\nPublicKey = Y\nEndpoint = 1.2.3.4:51820\nAllowedIPs = 0.0.0.0/0\nPersistentKeepalive = 25\n";
 
     #[test]
@@ -1403,6 +1691,16 @@ mod tests {
         assert!(normalize_smart_dns_host("x'; evil").is_err());
         assert!(normalize_smart_dns_host("a.b.dns.abs-computer.com").is_err());
         assert!(normalize_smart_dns_host("").is_err());
+    }
+
+    #[test]
+    fn local_forwarder_helpers() {
+        let q = build_dns_query(0x1234, "appointment.ivacbd.com");
+        assert_eq!(&q[0..2], &[0x12, 0x34]);
+        assert_eq!(q[5], 1); // qdcount
+        let fail = servfail(&q);
+        assert_eq!(fail[3] & 0x0f, 2); // SERVFAIL
+        assert_eq!(fail.len(), q.len()); // header + question kept
     }
 
     #[test]
