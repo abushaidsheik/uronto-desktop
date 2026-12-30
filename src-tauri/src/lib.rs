@@ -777,6 +777,7 @@ fn smart_dns_paths(app: &tauri::AppHandle) -> Result<(PathBuf, PathBuf), String>
 struct SmartDnsStatus {
     enabled: bool,
     supported: bool,
+    mode: String,
 }
 
 #[tauri::command]
@@ -801,18 +802,30 @@ fn smart_dns_status(app: tauri::AppHandle) -> SmartDnsStatus {
             }
         }
     }
-    let state_on = smart_dns_paths(&app)
-        .map(|(_, state)| state.exists())
-        .unwrap_or(false);
+    let mode = smart_dns_paths(&app)
+        .ok()
+        .and_then(|(_, state)| std::fs::read_to_string(state).ok())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let _ = build;
     SmartDnsStatus {
-        enabled: state_on || dns.split(',').any(|d| d.trim() == SMART_DNS_SERVER),
-        // Windows DoT client (netsh dnsclient dothost) needs 11 24H2+.
-        supported: build >= 26100,
+        enabled: !mode.is_empty() || dns.split(',').any(|d| d.trim() == SMART_DNS_SERVER),
+        // v0.1.15: every Windows works — 24H2+ DoT, older Win11 DoH
+        // (netsh), Win10/old builds Chrome/Edge Secure DNS (DoH policy).
+        supported: true,
+        mode,
     }
 }
 
 /// Elevated PowerShell that turns Smart DNS ON. Placeholders are filled
 /// with validated values only (hostname regex above, our own paths).
+/// Tiers (v0.1.15, owner PC is pre-24H2): build >= 26100 DoT system-wide;
+/// older Windows 11 (>= 22000) Windows DoH (netsh dohtemplate) + browser
+/// policy; Windows 10 / older: Chrome/Edge Secure DNS policy only
+/// (DnsOverHttpsMode=secure + DnsOverHttpsTemplates), adapter DNS
+/// untouched so nothing else can break. DoH tiers first prove the server
+/// DoH endpoint answers IVAC with our IP (setup-doh-windows-v2.sh must
+/// have run on the VPS); if not, exit 33 with nothing changed.
 fn smart_dns_on_script(host: &str, backup: &PathBuf, state: &PathBuf) -> String {
     r#"
 $ErrorActionPreference = 'Stop'
@@ -820,11 +833,29 @@ $server = '__SERVER__'
 $hostName = '__HOST__'
 $backupPath = '__BACKUP__'
 $statePath = '__STATE__'
+$template = "https://$hostName/dns-query"
+$build = [Environment]::OSVersion.Version.Build
 function Get-PhysicalAdapters {
   Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
     $_.Status -eq 'Up' -and
     $_.InterfaceDescription -notmatch 'WireGuard|TAP|Virtual|VPN|Loopback' -and
     $_.Name -notmatch 'Uronto|WireGuard'
+  }
+}
+function Set-BrowserPolicy($mode, $templates) {
+  foreach ($path in @('HKLM:\SOFTWARE\Policies\Google\Chrome','HKLM:\SOFTWARE\Policies\Microsoft\Edge')) {
+    if ($null -eq $mode) {
+      Remove-ItemProperty -Path $path -Name 'DnsOverHttpsMode' -ErrorAction SilentlyContinue
+    } else {
+      New-Item -Path $path -Force | Out-Null
+      Set-ItemProperty -Path $path -Name 'DnsOverHttpsMode' -Value $mode
+    }
+    if ($null -eq $templates) {
+      Remove-ItemProperty -Path $path -Name 'DnsOverHttpsTemplates' -ErrorAction SilentlyContinue
+    } else {
+      New-Item -Path $path -Force | Out-Null
+      Set-ItemProperty -Path $path -Name 'DnsOverHttpsTemplates' -Value $templates
+    }
   }
 }
 function Restore-FromBackup {
@@ -843,20 +874,53 @@ function Restore-FromBackup {
     }
   }
   foreach ($p in @($b.policies)) {
+    $tpl = $null
+    if ($p.PSObject.Properties.Name -contains 'templates') { $tpl = $p.templates }
     if ($null -eq $p.value) {
       Remove-ItemProperty -Path $p.path -Name 'DnsOverHttpsMode' -ErrorAction SilentlyContinue
     } else {
       New-Item -Path $p.path -Force | Out-Null
       Set-ItemProperty -Path $p.path -Name 'DnsOverHttpsMode' -Value $p.value
     }
+    if ($null -eq $tpl) {
+      Remove-ItemProperty -Path $p.path -Name 'DnsOverHttpsTemplates' -ErrorAction SilentlyContinue
+    } else {
+      New-Item -Path $p.path -Force | Out-Null
+      Set-ItemProperty -Path $p.path -Name 'DnsOverHttpsTemplates' -Value $tpl
+    }
   }
 }
+function Test-DoHEndpoint {
+  # Real DoH query for IVAC; answer must contain our server IP.
+  try {
+    $q = [System.Collections.Generic.List[byte]]::new()
+    $q.AddRange([byte[]](0x12,0x34,0x01,0x00,0x00,0x01,0x00,0x00,0x00,0x00,0x00,0x00))
+    foreach ($label in 'appointment.ivacbd.com'.Split('.')) {
+      $q.Add([byte]$label.Length)
+      $q.AddRange([System.Text.Encoding]::ASCII.GetBytes($label))
+    }
+    $q.AddRange([byte[]](0x00,0x00,0x01,0x00,0x01))
+    $b64 = [Convert]::ToBase64String($q.ToArray()).TrimEnd('=').Replace('+','-').Replace('/','_')
+    $tmp = [IO.Path]::Combine([IO.Path]::GetTempPath(), 'uronto-doh-test.bin')
+    & curl.exe -fsS --max-time 10 -H 'accept: application/dns-message' "$template`?dns=$b64" -o $tmp | Out-Null
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path $tmp)) { return $false }
+    $bytes = [IO.File]::ReadAllBytes($tmp)
+    Remove-Item $tmp -ErrorAction SilentlyContinue
+    if ($bytes.Length -lt 12 -or ($bytes[3] -band 0x0f) -ne 0) { return $false }
+    $hex = [BitConverter]::ToString($bytes)
+    $ipHex = [BitConverter]::ToString([byte[]]($server.Split('.') | ForEach-Object { [byte]$_ }))
+    return $hex.Contains($ipHex)
+  } catch { return $false }
+}
+$createdBackup = $false
 try {
-  if ([Environment]::OSVersion.Version.Build -lt 26100) { exit 24 }
   $adapters = @(Get-PhysicalAdapters)
-  if ($adapters.Count -eq 0) { exit 25 }
+  if ($build -ge 22000 -and $adapters.Count -eq 0) { exit 25 }
+  if ($build -lt 26100 -and -not (Test-DoHEndpoint)) { exit 33 }
   if (-not (Test-Path $backupPath)) {
-    $globalText = (netsh dnsclient show global | Out-String)
+    $createdBackup = $true
+    $globalText = ''
+    if ($build -ge 22000) { $globalText = (netsh dnsclient show global | Out-String) }
     $backup = [ordered]@{
       adapters = @($adapters | ForEach-Object {
         [ordered]@{
@@ -867,39 +931,67 @@ try {
         }
       })
       policies = @('HKLM:\SOFTWARE\Policies\Google\Chrome','HKLM:\SOFTWARE\Policies\Microsoft\Edge') | ForEach-Object {
-        $v = (Get-ItemProperty -Path $_ -Name 'DnsOverHttpsMode' -ErrorAction SilentlyContinue).DnsOverHttpsMode
-        [ordered]@{ path = $_; value = $v }
+        $item = Get-ItemProperty -Path $_ -ErrorAction SilentlyContinue
+        [ordered]@{ path = $_; value = $item.DnsOverHttpsMode; templates = $item.DnsOverHttpsTemplates }
       }
       dotBefore = [bool]($globalText -match '(?is)DNS over TLS[^:]*:\s*Enabled')
       dohBefore = [bool]($globalText -match '(?is)DNS over HTTPS[^:]*:\s*Enabled')
     }
     $backup | ConvertTo-Json -Depth 5 | Set-Content -Path $backupPath -Encoding UTF8
   }
-  netsh dnsclient set global dot=yes doh=no | Out-Null
-  if ($LASTEXITCODE -ne 0) { throw 'global' }
-  netsh dnsclient delete encryption server=$server | Out-Null
-  netsh dnsclient add encryption server=$server dothost="${hostName}:853" autoupgrade=yes udpfallback=no | Out-Null
-  if ($LASTEXITCODE -ne 0) { throw 'encryption' }
-  foreach ($a in $adapters) {
-    Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses $server
-    # IPv6 DNS would bypass Smart DNS; point it at localhost so Windows
-    # falls back to the IPv4 Smart DNS. Restored exactly on turn-off.
-    Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses '::1' -ErrorAction SilentlyContinue
+  if ($build -ge 26100) {
+    netsh dnsclient set global dot=yes doh=no | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'global' }
+    netsh dnsclient delete encryption server=$server | Out-Null
+    netsh dnsclient add encryption server=$server dothost="${hostName}:853" autoupgrade=yes udpfallback=no | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'encryption' }
+    foreach ($a in $adapters) {
+      Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses $server
+      Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses '::1' -ErrorAction SilentlyContinue
+    }
+    Set-BrowserPolicy 'off' $null
+    ipconfig /flushdns | Out-Null
+    Start-Sleep -Seconds 1
+    $answer = Resolve-DnsName 'appointment.ivacbd.com' -Type A -ErrorAction Stop
+    if (@($answer.IPAddress) -notcontains $server) { throw 'verify' }
+    Set-Content -Path $statePath -Value 'dot' -Encoding ASCII
+    exit 0
   }
-  foreach ($path in @('HKLM:\SOFTWARE\Policies\Google\Chrome','HKLM:\SOFTWARE\Policies\Microsoft\Edge')) {
-    New-Item -Path $path -Force | Out-Null
-    Set-ItemProperty -Path $path -Name 'DnsOverHttpsMode' -Value 'off'
+  # Older Windows: browser Secure DNS (DoH) always; Windows DoH too on 11.
+  Set-BrowserPolicy 'secure' $template
+  $mode = 'browser'
+  if ($build -ge 22000) {
+    try {
+      netsh dnsclient set global doh=yes dot=no | Out-Null
+      if ($LASTEXITCODE -ne 0) { throw 'global' }
+      netsh dnsclient delete encryption server=$server | Out-Null
+      netsh dnsclient add encryption server=$server dohtemplate=$template autoupgrade=yes udpfallback=no | Out-Null
+      if ($LASTEXITCODE -ne 0) { throw 'encryption' }
+      foreach ($a in $adapters) {
+        Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses $server
+        Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses '::1' -ErrorAction SilentlyContinue
+      }
+      ipconfig /flushdns | Out-Null
+      Start-Sleep -Seconds 1
+      $answer = Resolve-DnsName 'appointment.ivacbd.com' -Type A -ErrorAction Stop
+      if (@($answer.IPAddress) -notcontains $server) { throw 'verify' }
+      $mode = 'doh'
+    } catch {
+      # Windows DoH failed: undo adapter/netsh, browser DoH still works.
+      Restore-FromBackup
+      Set-BrowserPolicy 'secure' $template
+      netsh dnsclient delete encryption server=$server | Out-Null
+      ipconfig /flushdns | Out-Null
+      $mode = 'browser'
+    }
   }
-  ipconfig /flushdns | Out-Null
-  Start-Sleep -Seconds 1
-  $answer = Resolve-DnsName 'appointment.ivacbd.com' -Type A -ErrorAction Stop
-  if (@($answer.IPAddress) -notcontains $server) { throw 'verify' }
-  Set-Content -Path $statePath -Value 'on' -Encoding ASCII
+  Set-Content -Path $statePath -Value $mode -Encoding ASCII
   exit 0
 } catch {
   Restore-FromBackup
-  netsh dnsclient delete encryption server=$server | Out-Null
+  if ($build -ge 22000) { netsh dnsclient delete encryption server=$server | Out-Null }
   ipconfig /flushdns | Out-Null
+  if ($createdBackup) { Remove-Item $backupPath -ErrorAction SilentlyContinue }
   exit 31
 }
 "#
@@ -918,6 +1010,7 @@ $ErrorActionPreference = 'Stop'
 $server = '__SERVER__'
 $backupPath = '__BACKUP__'
 $statePath = '__STATE__'
+$build = [Environment]::OSVersion.Version.Build
 try {
   if (Test-Path $backupPath) {
     $b = Get-Content $backupPath -Raw | ConvertFrom-Json
@@ -934,16 +1027,26 @@ try {
       }
     }
     foreach ($p in @($b.policies)) {
+      $tpl = $null
+      if ($p.PSObject.Properties.Name -contains 'templates') { $tpl = $p.templates }
       if ($null -eq $p.value) {
         Remove-ItemProperty -Path $p.path -Name 'DnsOverHttpsMode' -ErrorAction SilentlyContinue
       } else {
         New-Item -Path $p.path -Force | Out-Null
         Set-ItemProperty -Path $p.path -Name 'DnsOverHttpsMode' -Value $p.value
       }
+      if ($null -eq $tpl) {
+        Remove-ItemProperty -Path $p.path -Name 'DnsOverHttpsTemplates' -ErrorAction SilentlyContinue
+      } else {
+        New-Item -Path $p.path -Force | Out-Null
+        Set-ItemProperty -Path $p.path -Name 'DnsOverHttpsTemplates' -Value $tpl
+      }
     }
-    $dot = if ($b.dotBefore) { 'yes' } else { 'no' }
-    $doh = if ($b.dohBefore) { 'yes' } else { 'no' }
-    netsh dnsclient set global dot=$dot doh=$doh | Out-Null
+    if ($build -ge 22000) {
+      $dot = if ($b.dotBefore) { 'yes' } else { 'no' }
+      $doh = if ($b.dohBefore) { 'yes' } else { 'no' }
+      netsh dnsclient set global dot=$dot doh=$doh | Out-Null
+    }
   } else {
     Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
       $_.Status -eq 'Up' -and $_.InterfaceDescription -notmatch 'WireGuard|TAP|Virtual|VPN|Loopback'
@@ -951,8 +1054,12 @@ try {
       netsh interface ipv4 set dnsservers name="$($_.Name)" source=dhcp | Out-Null
       netsh interface ipv6 set dnsservers name="$($_.Name)" source=dhcp | Out-Null
     }
+    foreach ($path in @('HKLM:\SOFTWARE\Policies\Google\Chrome','HKLM:\SOFTWARE\Policies\Microsoft\Edge')) {
+      Remove-ItemProperty -Path $path -Name 'DnsOverHttpsMode' -ErrorAction SilentlyContinue
+      Remove-ItemProperty -Path $path -Name 'DnsOverHttpsTemplates' -ErrorAction SilentlyContinue
+    }
   }
-  netsh dnsclient delete encryption server=$server | Out-Null
+  if ($build -ge 22000) { netsh dnsclient delete encryption server=$server | Out-Null }
   ipconfig /flushdns | Out-Null
   Remove-Item $statePath -ErrorAction SilentlyContinue
   Remove-Item $backupPath -ErrorAction SilentlyContinue
@@ -1013,8 +1120,8 @@ async fn smart_dns_set(
             "Windows অনুমতি (UAC) বাতিল করা হয়েছে, তাই Smart DNS বদলায়নি। আবার চেষ্টা করে Yes দিন।"
                 .to_string(),
         ),
-        Ok(24) => Err(
-            "এই Windows সংস্করণে Smart DNS বসানো যাবে না — Windows 11 (24H2 বা নতুন) লাগবে। Settings → Windows Update থেকে আপডেট করে আবার চেষ্টা করুন; ততদিন VPN-ই পথ।"
+        Ok(33) => Err(
+            "Smart DNS-এর সার্ভার DoH এখনো চালু হয়নি, তাই পুরনো Windows-এ বসানো যায়নি — কিছুই বদলায়নি। সাপোর্টে জানান; ততদিন VPN ব্যবহার করুন।"
                 .to_string(),
         ),
         Ok(25) => Err(
