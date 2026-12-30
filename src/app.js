@@ -397,7 +397,10 @@ async function toggleVpn() {
   try {
     const s = state.connected
       ? await invoke("vpn_disconnect")
-      : await invoke("vpn_connect", { profile: state.order.profile_conf || state.order.profile });
+      : await invoke("vpn_connect", {
+          profile: state.order.profile_conf || state.order.profile,
+          mode: localStorage.getItem("uronto-mode") || "smart",
+        });
     state.connected = !!s.connected;
     state.wireguardInstalled = !!s.wireguard_installed;
     toast(state.connected ? "VPN connected — you are on the Bangladesh connection. · VPN চালু হয়েছে।" : "VPN disconnected. · VPN বন্ধ করা হয়েছে।");
@@ -567,6 +570,23 @@ $("logoutBtn").addEventListener("click", async () => {
 });
 document.querySelectorAll("#themeSeg button").forEach((b) =>
   b.addEventListener("click", () => applyTheme(b.dataset.themeChoice))
+);
+function applyMode(mode) {
+  localStorage.setItem("uronto-mode", mode);
+  document.querySelectorAll("#modeSeg button").forEach((b) =>
+    b.classList.toggle("on", b.dataset.modeChoice === mode)
+  );
+}
+applyMode(localStorage.getItem("uronto-mode") || "smart");
+document.querySelectorAll("#modeSeg button").forEach((b) =>
+  b.addEventListener("click", () => {
+    applyMode(b.dataset.modeChoice);
+    toast(
+      state.connected
+        ? "Mode saved — Disconnect and Connect again to apply it. · মোড সেভ হয়েছে — Disconnect করে আবার Connect করুন।"
+        : "Mode saved. · মোড সেভ হয়েছে।"
+    );
+  })
 );
 $("traySwitch").addEventListener("click", () => {
   const on = !$("traySwitch").classList.contains("on");

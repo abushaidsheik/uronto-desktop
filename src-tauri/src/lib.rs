@@ -35,6 +35,27 @@ const TUNNEL_NAME: &str = "UrontoVPN";
 /// architecture and validates signatures itself (wireguard.com enterprise
 /// docs). We additionally verify its Authenticode signature before running.
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Smart (split-tunnel) mode routes ONLY these Bangladeshi services through
+/// Dhaka; everything else goes direct, so normal browsing keeps full speed
+/// (owner report 2026-12-30: full tunnel made the whole PC slow).
+/// WireGuard routes by IP, not domain, and IVAC sits behind Cloudflare
+/// (non-BD IPs), so a BD-prefix list would miss it — instead these names
+/// are resolved at Connect time and their current IPs become /32 routes.
+/// bKash is deliberately absent: it detects an active VPN and must stay
+/// on Smart DNS only (proven rule, 2026-12-27).
+const SMART_DOMAINS: &[&str] = &[
+    "appointment.ivacbd.com",
+    "ivacbd.com",
+    "www.ivacbd.com",
+    "app.mynagad.com",
+    "mynagad.com",
+    "nagad.com.bd",
+    "tallykhata.com",
+    "tallypay.net",
+];
+/// 1280 avoids fragmentation/timeouts on mobile-hotspot and PPPoE links
+/// where the WireGuard default (1420) stalls large packets (IVAC timeout).
+const TUNNEL_MTU: u32 = 1280;
 
 pub struct AppState {
     minimize_to_tray: AtomicBool,
@@ -566,9 +587,84 @@ fn validate_profile(profile: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Rewrite the server profile for the chosen mode before it is written.
+/// Smart: AllowedIPs = tunnel net + resolved service IPs, DNS line removed
+/// (normal DNS stays direct and fast). Full: everything via Dhaka, IPv6
+/// included so it cannot bypass the tunnel and stall/fail geo checks.
+/// Both modes pin MTU 1280. Pure string work — unit-tested below.
+fn transform_profile(profile: &str, mode: &str, smart_ips: &[String]) -> String {
+    let smart = mode != "full";
+    let allowed = if smart {
+        let mut parts = vec!["10.8.0.0/24".to_string()];
+        parts.extend(smart_ips.iter().map(|ip| format!("{ip}/32")));
+        parts.join(", ")
+    } else {
+        "0.0.0.0/0, ::/0".to_string()
+    };
+    let has_mtu = profile
+        .lines()
+        .any(|l| l.trim_start().to_lowercase().starts_with("mtu"));
+    let mut out: Vec<String> = Vec::new();
+    for line in profile.lines() {
+        let key = line
+            .split('=')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_lowercase();
+        if key == "allowedips" {
+            out.push(format!("AllowedIPs = {allowed}"));
+        } else if smart && key == "dns" {
+            // Direct DNS in smart mode: no Dhaka round-trip per lookup.
+            continue;
+        } else {
+            out.push(line.to_string());
+            if !has_mtu && line.trim().eq_ignore_ascii_case("[interface]") {
+                out.push(format!("MTU = {TUNNEL_MTU}"));
+            }
+        }
+    }
+    out.join("\n") + "\n"
+}
+
+fn resolve_smart_ips() -> Vec<String> {
+    use std::collections::BTreeSet;
+    use std::net::ToSocketAddrs;
+    let mut ips = BTreeSet::new();
+    for domain in SMART_DOMAINS {
+        if let Ok(addrs) = format!("{domain}:443").to_socket_addrs() {
+            for a in addrs {
+                if a.is_ipv4() {
+                    ips.insert(a.ip().to_string());
+                }
+            }
+        }
+    }
+    ips.into_iter().collect()
+}
+
 #[tauri::command]
-async fn vpn_connect(app: tauri::AppHandle, profile: String) -> Result<VpnStatus, String> {
+async fn vpn_connect(
+    app: tauri::AppHandle,
+    profile: String,
+    mode: Option<String>,
+) -> Result<VpnStatus, String> {
     validate_profile(&profile)?;
+    let mode = mode.unwrap_or_else(|| "smart".to_string());
+    let profile = if mode == "full" {
+        transform_profile(&profile, "full", &[])
+    } else {
+        let ips = tauri::async_runtime::spawn_blocking(resolve_smart_ips)
+            .await
+            .unwrap_or_default();
+        if ips.is_empty() {
+            return Err(
+                "বাংলাদেশি সার্ভিসের ঠিকানা পাওয়া যায়নি, তাই Smart মোড চালু হয়নি। ইন্টারনেট দেখে আবার চেষ্টা করুন, অথবা Settings থেকে Full মোড বেছে নিন।"
+                    .to_string(),
+            );
+        }
+        transform_profile(&profile, "smart", &ips)
+    };
     let exe = wireguard_exe().ok_or(
         "VPN ইঞ্জিন এখনো বসেনি। উপরের ব্যানার থেকে আবার চেষ্টা করুন।",
     )?;
@@ -859,4 +955,27 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Uronto VPN");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::transform_profile;
+    const SAMPLE: &str = "[Interface]\nPrivateKey = X\nAddress = 10.8.0.10/32\nDNS = 10.8.0.1\n\n[Peer]\nPublicKey = Y\nEndpoint = 1.2.3.4:51820\nAllowedIPs = 0.0.0.0/0\nPersistentKeepalive = 25\n";
+
+    #[test]
+    fn smart_mode_splits_and_drops_dns() {
+        let out = transform_profile(SAMPLE, "smart", &["104.26.14.90".to_string()]);
+        assert!(out.contains("AllowedIPs = 10.8.0.0/24, 104.26.14.90/32"));
+        assert!(!out.contains("DNS ="));
+        assert!(out.contains("MTU = 1280"));
+        assert!(!out.contains("0.0.0.0/0"));
+    }
+
+    #[test]
+    fn full_mode_keeps_dns_and_covers_ipv6() {
+        let out = transform_profile(SAMPLE, "full", &[]);
+        assert!(out.contains("AllowedIPs = 0.0.0.0/0, ::/0"));
+        assert!(out.contains("DNS = 10.8.0.1"));
+        assert!(out.contains("MTU = 1280"));
+    }
 }
