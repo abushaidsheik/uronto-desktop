@@ -1321,13 +1321,19 @@ async fn smart_dns_set(
     let (backup, state_path, watchdog) = smart_dns_paths(&app)?;
     if enabled {
         let host = normalize_smart_dns_host(&hostname)?;
-        {
+        // Compute first and drop the lock guard before moving `state`
+        // into smart_dns_status (E0505: cannot move out of `state`
+        // while the guard borrows it; the guard would also deadlock
+        // smart_dns_status, which locks the same mutex).
+        let already_running = {
             let current = state.smart_dns_fwd.lock().unwrap();
-            if let Some(handle) = current.as_ref() {
-                if handle.host == host {
-                    return Ok(smart_dns_status(app, state));
-                }
-            }
+            current
+                .as_ref()
+                .map(|handle| handle.host == host)
+                .unwrap_or(false)
+        };
+        if already_running {
+            return Ok(smart_dns_status(app, state));
         }
         // Prove Smart DNS answers first; nothing changes on failure.
         let verify_host = host.clone();
@@ -1339,7 +1345,10 @@ async fn smart_dns_set(
                     .to_string()
             })?;
         // Replace a forwarder running for a different hostname.
-        if let Some(old) = state.smart_dns_fwd.lock().unwrap().take() {
+        // Take it out in its own scope so the lock guard is dropped
+        // before the await (guard is not Send / would borrow `state`).
+        let old = { state.smart_dns_fwd.lock().unwrap().take() };
+        if let Some(old) = old {
             old.stop.store(true, Ordering::Relaxed);
             tokio::time::sleep(Duration::from_millis(600)).await;
         }
@@ -1391,7 +1400,8 @@ async fn smart_dns_set(
         .map_err(|_| "Smart DNS-এর কাজটি মাঝপথে থেমে গেছে।".to_string())?;
         match code {
             Ok(0) => {
-                if let Some(handle) = state.smart_dns_fwd.lock().unwrap().take() {
+                let handle = { state.smart_dns_fwd.lock().unwrap().take() };
+                if let Some(handle) = handle {
                     handle.stop.store(true, Ordering::Relaxed);
                 }
                 let _ = std::fs::remove_file(&watchdog);
