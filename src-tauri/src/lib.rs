@@ -726,6 +726,316 @@ async fn vpn_disconnect() -> Result<VpnStatus, String> {
     Err("VPN সার্ভিস বন্ধ হতে দেরি হচ্ছে, কিছুক্ষণ পর আবার দেখুন।".to_string())
 }
 
+// ------------------------------------------------------------- Smart DNS
+// One-button Smart DNS for Windows (owner request 2026-12-31): the same
+// DoT hostname the phone uses, set on the PC so IVAC/bKash-web work
+// without the VPN tunnel slowing everything else. Nagad/TallyKhata/
+// TallyPay stay VPN-only — they are not in the Smart DNS list and this
+// code never adds them. Turning it on needs one UAC prompt; the previous
+// DNS of every adapter (and Chrome/Edge Secure-DNS policy) is backed up
+// first and restored exactly on turn-off. Any failure mid-way rolls
+// back inside the elevated script, so the PC is never left without DNS.
+const SMART_DNS_SERVER: &str = "160.250.37.140";
+
+/// Accept the account hostname as shown in the app (full
+/// `<label>.dns.abs-computer.com`) or a bare label. Anything else is
+/// refused before it can reach a shell script.
+fn normalize_smart_dns_host(raw: &str) -> Result<String, String> {
+    let host = raw.trim().trim_end_matches('.').to_lowercase();
+    let label = host
+        .strip_suffix(".dns.abs-computer.com")
+        .unwrap_or(&host);
+    let ok = !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    if !ok {
+        return Err(
+            "আপনার Smart DNS hostname পাওয়া যায়নি — প্যাকেজ চালু আছে কিনা দেখে Refresh করুন, না হলে সাপোর্টে জানান।"
+                .to_string(),
+        );
+    }
+    Ok(format!("{label}.dns.abs-computer.com"))
+}
+
+fn smart_dns_paths(app: &tauri::AppHandle) -> Result<(PathBuf, PathBuf), String> {
+    let dir = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| format!("অ্যাপের ফোল্ডার পাওয়া যায়নি: {e}"))?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("ফোল্ডার তৈরি করা যায়নি: {e}"))?;
+    Ok((
+        dir.join("smartdns-backup.json"),
+        dir.join("smartdns-state.txt"),
+    ))
+}
+
+#[derive(Serialize)]
+struct SmartDnsStatus {
+    enabled: bool,
+    supported: bool,
+}
+
+#[tauri::command]
+fn smart_dns_status(app: tauri::AppHandle) -> SmartDnsStatus {
+    let script = format!(
+        "$b=[Environment]::OSVersion.Version.Build; \
+         $dns=(Get-DnsClientServerAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | \
+         ForEach-Object {{ $_.ServerAddresses }}) -join ','; \
+         Write-Output \"BUILD=$b\"; Write-Output \"DNS=$dns\""
+    );
+    let out = hidden_command("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output();
+    let (mut build, mut dns) = (0u32, String::new());
+    if let Ok(o) = out {
+        for line in String::from_utf8_lossy(&o.stdout).lines() {
+            if let Some(v) = line.trim().strip_prefix("BUILD=") {
+                build = v.trim().parse().unwrap_or(0);
+            }
+            if let Some(v) = line.trim().strip_prefix("DNS=") {
+                dns = v.trim().to_string();
+            }
+        }
+    }
+    let state_on = smart_dns_paths(&app)
+        .map(|(_, state)| state.exists())
+        .unwrap_or(false);
+    SmartDnsStatus {
+        enabled: state_on || dns.split(',').any(|d| d.trim() == SMART_DNS_SERVER),
+        // Windows DoT client (netsh dnsclient dothost) needs 11 24H2+.
+        supported: build >= 26100,
+    }
+}
+
+/// Elevated PowerShell that turns Smart DNS ON. Placeholders are filled
+/// with validated values only (hostname regex above, our own paths).
+fn smart_dns_on_script(host: &str, backup: &PathBuf, state: &PathBuf) -> String {
+    r#"
+$ErrorActionPreference = 'Stop'
+$server = '__SERVER__'
+$hostName = '__HOST__'
+$backupPath = '__BACKUP__'
+$statePath = '__STATE__'
+function Get-PhysicalAdapters {
+  Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
+    $_.Status -eq 'Up' -and
+    $_.InterfaceDescription -notmatch 'WireGuard|TAP|Virtual|VPN|Loopback' -and
+    $_.Name -notmatch 'Uronto|WireGuard'
+  }
+}
+function Restore-FromBackup {
+  if (-not (Test-Path $backupPath)) { return }
+  $b = Get-Content $backupPath -Raw | ConvertFrom-Json
+  foreach ($a in @($b.adapters)) {
+    if (@($a.v4).Count -gt 0) {
+      Set-DnsClientServerAddress -InterfaceIndex $a.index -ServerAddresses @($a.v4) -ErrorAction SilentlyContinue
+    } else {
+      netsh interface ipv4 set dnsservers name="$($a.name)" source=dhcp | Out-Null
+    }
+    if (@($a.v6).Count -gt 0) {
+      Set-DnsClientServerAddress -InterfaceIndex $a.index -ServerAddresses @($a.v6) -ErrorAction SilentlyContinue
+    } else {
+      netsh interface ipv6 set dnsservers name="$($a.name)" source=dhcp | Out-Null
+    }
+  }
+  foreach ($p in @($b.policies)) {
+    if ($null -eq $p.value) {
+      Remove-ItemProperty -Path $p.path -Name 'DnsOverHttpsMode' -ErrorAction SilentlyContinue
+    } else {
+      New-Item -Path $p.path -Force | Out-Null
+      Set-ItemProperty -Path $p.path -Name 'DnsOverHttpsMode' -Value $p.value
+    }
+  }
+}
+try {
+  if ([Environment]::OSVersion.Version.Build -lt 26100) { exit 24 }
+  $adapters = @(Get-PhysicalAdapters)
+  if ($adapters.Count -eq 0) { exit 25 }
+  if (-not (Test-Path $backupPath)) {
+    $globalText = (netsh dnsclient show global | Out-String)
+    $backup = [ordered]@{
+      adapters = @($adapters | ForEach-Object {
+        [ordered]@{
+          index = $_.ifIndex
+          name = $_.Name
+          v4 = @((Get-DnsClientServerAddress -InterfaceIndex $_.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses)
+          v6 = @((Get-DnsClientServerAddress -InterfaceIndex $_.ifIndex -AddressFamily IPv6 -ErrorAction SilentlyContinue).ServerAddresses)
+        }
+      })
+      policies = @('HKLM:\SOFTWARE\Policies\Google\Chrome','HKLM:\SOFTWARE\Policies\Microsoft\Edge') | ForEach-Object {
+        $v = (Get-ItemProperty -Path $_ -Name 'DnsOverHttpsMode' -ErrorAction SilentlyContinue).DnsOverHttpsMode
+        [ordered]@{ path = $_; value = $v }
+      }
+      dotBefore = [bool]($globalText -match '(?is)DNS over TLS[^:]*:\s*Enabled')
+      dohBefore = [bool]($globalText -match '(?is)DNS over HTTPS[^:]*:\s*Enabled')
+    }
+    $backup | ConvertTo-Json -Depth 5 | Set-Content -Path $backupPath -Encoding UTF8
+  }
+  netsh dnsclient set global dot=yes doh=no | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw 'global' }
+  netsh dnsclient delete encryption server=$server | Out-Null
+  netsh dnsclient add encryption server=$server dothost="${hostName}:853" autoupgrade=yes udpfallback=no | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw 'encryption' }
+  foreach ($a in $adapters) {
+    Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses $server
+    # IPv6 DNS would bypass Smart DNS; point it at localhost so Windows
+    # falls back to the IPv4 Smart DNS. Restored exactly on turn-off.
+    Set-DnsClientServerAddress -InterfaceIndex $a.ifIndex -ServerAddresses '::1' -ErrorAction SilentlyContinue
+  }
+  foreach ($path in @('HKLM:\SOFTWARE\Policies\Google\Chrome','HKLM:\SOFTWARE\Policies\Microsoft\Edge')) {
+    New-Item -Path $path -Force | Out-Null
+    Set-ItemProperty -Path $path -Name 'DnsOverHttpsMode' -Value 'off'
+  }
+  ipconfig /flushdns | Out-Null
+  Start-Sleep -Seconds 1
+  $answer = Resolve-DnsName 'appointment.ivacbd.com' -Type A -ErrorAction Stop
+  if (@($answer.IPAddress) -notcontains $server) { throw 'verify' }
+  Set-Content -Path $statePath -Value 'on' -Encoding ASCII
+  exit 0
+} catch {
+  Restore-FromBackup
+  netsh dnsclient delete encryption server=$server | Out-Null
+  ipconfig /flushdns | Out-Null
+  exit 31
+}
+"#
+    .replace("__SERVER__", SMART_DNS_SERVER)
+    .replace("__HOST__", host)
+    .replace("__BACKUP__", &backup.to_string_lossy().replace('\'', "''"))
+    .replace("__STATE__", &state.to_string_lossy().replace('\'', "''"))
+}
+
+/// Elevated PowerShell that turns Smart DNS OFF and restores the exact
+/// previous DNS/policy from the backup (DHCP when there is no backup,
+/// e.g. it was set by hand from the guide).
+fn smart_dns_off_script(backup: &PathBuf, state: &PathBuf) -> String {
+    r#"
+$ErrorActionPreference = 'Stop'
+$server = '__SERVER__'
+$backupPath = '__BACKUP__'
+$statePath = '__STATE__'
+try {
+  if (Test-Path $backupPath) {
+    $b = Get-Content $backupPath -Raw | ConvertFrom-Json
+    foreach ($a in @($b.adapters)) {
+      if (@($a.v4).Count -gt 0) {
+        Set-DnsClientServerAddress -InterfaceIndex $a.index -ServerAddresses @($a.v4) -ErrorAction SilentlyContinue
+      } else {
+        netsh interface ipv4 set dnsservers name="$($a.name)" source=dhcp | Out-Null
+      }
+      if (@($a.v6).Count -gt 0) {
+        Set-DnsClientServerAddress -InterfaceIndex $a.index -ServerAddresses @($a.v6) -ErrorAction SilentlyContinue
+      } else {
+        netsh interface ipv6 set dnsservers name="$($a.name)" source=dhcp | Out-Null
+      }
+    }
+    foreach ($p in @($b.policies)) {
+      if ($null -eq $p.value) {
+        Remove-ItemProperty -Path $p.path -Name 'DnsOverHttpsMode' -ErrorAction SilentlyContinue
+      } else {
+        New-Item -Path $p.path -Force | Out-Null
+        Set-ItemProperty -Path $p.path -Name 'DnsOverHttpsMode' -Value $p.value
+      }
+    }
+    $dot = if ($b.dotBefore) { 'yes' } else { 'no' }
+    $doh = if ($b.dohBefore) { 'yes' } else { 'no' }
+    netsh dnsclient set global dot=$dot doh=$doh | Out-Null
+  } else {
+    Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object {
+      $_.Status -eq 'Up' -and $_.InterfaceDescription -notmatch 'WireGuard|TAP|Virtual|VPN|Loopback'
+    } | ForEach-Object {
+      netsh interface ipv4 set dnsservers name="$($_.Name)" source=dhcp | Out-Null
+      netsh interface ipv6 set dnsservers name="$($_.Name)" source=dhcp | Out-Null
+    }
+  }
+  netsh dnsclient delete encryption server=$server | Out-Null
+  ipconfig /flushdns | Out-Null
+  Remove-Item $statePath -ErrorAction SilentlyContinue
+  Remove-Item $backupPath -ErrorAction SilentlyContinue
+  exit 0
+} catch {
+  exit 32
+}
+"#
+    .replace("__SERVER__", SMART_DNS_SERVER)
+    .replace("__BACKUP__", &backup.to_string_lossy().replace('\'', "''"))
+    .replace("__STATE__", &state.to_string_lossy().replace('\'', "''"))
+}
+
+#[tauri::command]
+async fn smart_dns_set(
+    app: tauri::AppHandle,
+    hostname: String,
+    enabled: bool,
+) -> Result<SmartDnsStatus, String> {
+    let (backup, state) = smart_dns_paths(&app)?;
+    let script = if enabled {
+        let host = normalize_smart_dns_host(&hostname)?;
+        smart_dns_on_script(&host, &backup, &state)
+    } else {
+        smart_dns_off_script(&backup, &state)
+    };
+    // The script contains the account hostname: per-user folder only,
+    // deleted right after it runs.
+    let dir = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| format!("অ্যাপের ফোল্ডার পাওয়া যায়নি: {e}"))?;
+    let script_path = dir.join("smartdns-toggle.ps1");
+    std::fs::write(&script_path, script)
+        .map_err(|e| format!("স্ক্রিপ্ট সেভ করা যায়নি: {e}"))?;
+    let run_path = script_path.clone();
+    let code = tauri::async_runtime::spawn_blocking(move || {
+        run_elevated(
+            &PathBuf::from("powershell.exe"),
+            &[
+                "-NoProfile".to_string(),
+                "-NonInteractive".to_string(),
+                "-ExecutionPolicy".to_string(),
+                "Bypass".to_string(),
+                "-WindowStyle".to_string(),
+                "Hidden".to_string(),
+                "-File".to_string(),
+                run_path.to_string_lossy().to_string(),
+            ],
+        )
+    })
+    .await
+    .map_err(|_| "Smart DNS-এর কাজটি মাঝপথে থেমে গেছে।".to_string())?;
+    let _ = std::fs::remove_file(&script_path);
+    match code {
+        Ok(0) => Ok(smart_dns_status(app)),
+        Ok(1223) => Err(
+            "Windows অনুমতি (UAC) বাতিল করা হয়েছে, তাই Smart DNS বদলায়নি। আবার চেষ্টা করে Yes দিন।"
+                .to_string(),
+        ),
+        Ok(24) => Err(
+            "এই Windows সংস্করণে Smart DNS বসানো যাবে না — Windows 11 (24H2 বা নতুন) লাগবে। Settings → Windows Update থেকে আপডেট করে আবার চেষ্টা করুন; ততদিন VPN-ই পথ।"
+                .to_string(),
+        ),
+        Ok(25) => Err(
+            "চালু নেটওয়ার্ক (Wi-Fi/Ethernet) পাওয়া যায়নি — ইন্টারনেট চালু করে আবার চেষ্টা করুন।"
+                .to_string(),
+            ),
+        Ok(31) => Err(
+            "Smart DNS চালু করা যায়নি, আগের DNS ফিরিয়ে দেওয়া হয়েছে — ইন্টারনেট আগের মতোই চলবে। Extension OFF ও VPN Disconnect করে আবার চেষ্টা করুন; বারবার হলে সাপোর্টে জানান।"
+                .to_string(),
+        ),
+        Ok(32) => Err(
+            "Smart DNS বন্ধ করা যায়নি — আবার চেষ্টা করুন; বারবার হলে সাপোর্টে জানান।"
+                .to_string(),
+        ),
+        Ok(other) => Err(format!(
+            "Smart DNS বদলানো যায়নি (code {other}) — আবার চেষ্টা করুন; বারবার হলে সাপোর্টে জানান।"
+        )),
+        Err(e) => Err(e),
+    }
+}
+
 // ----------------------------------------------------------------- update
 
 fn version_parts(v: &str) -> Vec<u64> {
@@ -946,6 +1256,8 @@ pub fn run() {
             ensure_wireguard,
             vpn_connect,
             vpn_disconnect,
+            smart_dns_status,
+            smart_dns_set,
             check_update,
             open_url,
             set_minimize_to_tray,
@@ -959,7 +1271,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::transform_profile;
+    use super::{normalize_smart_dns_host, transform_profile};
     const SAMPLE: &str = "[Interface]\nPrivateKey = X\nAddress = 10.8.0.10/32\nDNS = 10.8.0.1\n\n[Peer]\nPublicKey = Y\nEndpoint = 1.2.3.4:51820\nAllowedIPs = 0.0.0.0/0\nPersistentKeepalive = 25\n";
 
     #[test]
@@ -969,6 +1281,21 @@ mod tests {
         assert!(!out.contains("DNS ="));
         assert!(out.contains("MTU = 1280"));
         assert!(!out.contains("0.0.0.0/0"));
+    }
+
+    #[test]
+    fn smart_dns_host_validation() {
+        assert_eq!(
+            normalize_smart_dns_host("Abc123.dns.abs-computer.com").unwrap(),
+            "abc123.dns.abs-computer.com"
+        );
+        assert_eq!(
+            normalize_smart_dns_host("abc123").unwrap(),
+            "abc123.dns.abs-computer.com"
+        );
+        assert!(normalize_smart_dns_host("x'; evil").is_err());
+        assert!(normalize_smart_dns_host("a.b.dns.abs-computer.com").is_err());
+        assert!(normalize_smart_dns_host("").is_err());
     }
 
     #[test]
