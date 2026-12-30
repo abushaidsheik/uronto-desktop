@@ -432,9 +432,7 @@ async function refreshSmartDns() {
     state.smartDnsMode = s.mode || "";
     if (state.smartDns)
       $("smartDnsState").textContent =
-        state.smartDnsMode === "browser"
-          ? "Smart DNS is ON in Chrome/Edge (Secure DNS) — reopen the browser, then open IVAC. Keep the Extension OFF. · Smart DNS Chrome/Edge-এ চালু — ব্রাউজার আবার খুলে IVAC খুলুন, Extension OFF রাখুন।"
-          : "Smart DNS is ON — reopen Chrome, then open IVAC. Keep the Extension OFF and VPN disconnected. · Smart DNS চালু — Chrome আবার খুলে IVAC খুলুন।";
+        "Smart DNS is ON (inside the app) — reopen Chrome, then open IVAC. Keep the Extension OFF and VPN disconnected. If the app is closed, your previous DNS returns by itself within a minute. · Smart DNS চালু (অ্যাপের ভিতরে) — Chrome আবার খুলে IVAC খুলুন। অ্যাপ বন্ধ করলে এক মিনিটের মধ্যে আগের DNS নিজে ফিরে আসবে।";
   } catch (_) {}
   renderSmartDns();
 }
